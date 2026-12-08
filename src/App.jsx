@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Wallet, LayoutDashboard, UploadCloud, ListFilter, Target,
   Plus, Search, Trash2, Sparkles, ArrowDownLeft, ArrowUpRight,
-  Scale, CreditCard, LogOut, X, Check, Download, Eraser, TrendingUp, Store
+  Scale, CreditCard, LogOut, X, Check, Download, Eraser, TrendingUp, Store, Eye, EyeOff, Share2
 } from 'lucide-react';
 import { supabase } from './lib/supabase';
 import { parseStatementFile } from './lib/parsers';
@@ -131,6 +131,21 @@ export default function App() {
   const variableExpense = Math.max(0, expense - fixedExpense);
   const net = income - expense;
   const savingsRate = income > 0 ? Math.round((net / income) * 100) : 0;
+
+  const monthlyAverages = useMemo(() => {
+    const activeMonths = availableMonths.length || 1;
+    const allVis = transactions.filter((t) => !t.is_internal);
+    const totalInc = allVis.filter((t) => t.tx_type === 'income').reduce((s, t) => s + Number(t.amount), 0);
+    const totalExp = allVis.filter((t) => t.tx_type === 'expense').reduce((s, t) => s + Number(t.amount), 0);
+    return { avgIncome: totalInc / activeMonths, avgExpense: totalExp / activeMonths, count: activeMonths };
+  }, [transactions, availableMonths]);
+
+  const accountSyncStatus = useMemo(() => {
+    return ['מזרחי טפחות', 'כאל', 'מקס'].map((acc) => {
+      const dates = transactions.filter((t) => t.account === acc && t.tx_date).map((t) => t.tx_date).sort().reverse();
+      return { account: acc, lastDate: dates[0] || null };
+    });
+  }, [transactions]);
 
   const futureInstallments = useMemo(() => {
     return transactions
@@ -290,6 +305,25 @@ export default function App() {
     }
     notify('הקטגוריה עודכנה ונשמר כלל אוטומטי להבא');
     loadAll();
+  }
+
+  async function toggleInternal(tx) {
+    const nextVal = !tx.is_internal;
+    await supabase.from('transactions').update({ is_internal: nextVal }).eq('id', tx.id);
+    notify(nextVal ? 'השורה הוחרגה מהתזרים (נשמרה בהיסטוריה)' : 'השורה הוחזרה לתזרים');
+    loadAll();
+  }
+
+  async function copyWhatsAppSummary() {
+    const top3 = categoryBreakdown.slice(0, 3).map((c, i) => `${i + 1}. ${c.cat}: ${formatNIS(c.value)}`).join('\n');
+    const title = filterMonth === 'all' ? 'כל התקופה' : filterMonth;
+    const text = `סיכום כספים (${title}):\nהכנסות: ${formatNIS(income)}\nהוצאות: ${formatNIS(expense)}\nנטו: ${formatNIS(net)}\n\nקטגוריות מובילות:\n${top3 || 'אין נתונים'}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      notify('הסיכום הועתק — מוכן להדבקה בוואטסאפ!');
+    } catch {
+      notify('לא ניתן להעתיק אוטומטית בדפדפן זה', 'error');
+    }
   }
 
   async function deleteTx(id) {
@@ -503,7 +537,19 @@ export default function App() {
                 <option value="מקס">כרטיס מקס</option>
               </select>
             </div>
-            <span className="text-xs text-slate-400">{visibleForKPI.length} תנועות מוצגות</span>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                {accountSyncStatus.map((s) => (
+                  <span key={s.account} className={`px-2 py-1 rounded-lg border ${s.lastDate ? 'bg-slate-50 border-slate-200 text-slate-600' : 'bg-amber-50 border-amber-200 text-amber-700'}`}>
+                    <strong>{s.account}:</strong> {s.lastDate || 'טרם עלה'}
+                  </span>
+                ))}
+              </div>
+              <button onClick={copyWhatsAppSummary} className="text-xs font-medium bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-1.5 rounded-xl flex items-center gap-1">
+                <Share2 className="w-3.5 h-3.5" />
+                העתק סיכום
+              </button>
+            </div>
           </div>
         )}
 
@@ -516,6 +562,7 @@ export default function App() {
                   <ArrowDownLeft className="w-5 h-5 text-sky-600" />
                 </div>
                 <div className="text-2xl font-extrabold text-sky-600">{formatNIS(income)}</div>
+                <div className="text-[11px] text-slate-400 mt-1">ממוצע חודשי ({monthlyAverages.count} חודשים): {formatNIS(monthlyAverages.avgIncome)}</div>
               </div>
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between mb-2">
@@ -524,6 +571,7 @@ export default function App() {
                 </div>
                 <div className="text-2xl font-extrabold text-rose-600">{formatNIS(expense)}</div>
                 <div className="text-[11px] text-slate-400 mt-1">קבועות: {formatNIS(fixedExpense)} · משתנות: {formatNIS(variableExpense)}</div>
+                <div className="text-[11px] text-slate-400">ממוצע חודשי: {formatNIS(monthlyAverages.avgExpense)}</div>
               </div>
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between mb-2">
@@ -773,7 +821,7 @@ export default function App() {
                       <th className="p-3">חשבון</th>
                       <th className="p-3">קטגוריה</th>
                       <th className="p-3 text-left">סכום</th>
-                      <th className="p-3 text-center">מחיקה</th>
+                      <th className="p-3 text-center">פעולות</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y">
@@ -796,8 +844,11 @@ export default function App() {
                           <td className={`p-3 text-left font-bold ${t.tx_type === 'income' ? 'text-sky-600' : ''}`}>
                             {t.tx_type === 'income' ? '+' : '-'}{formatNIS(t.amount)}
                           </td>
-                          <td className="p-3 text-center">
-                            <button onClick={() => deleteTx(t.id)} className="text-slate-400 hover:text-rose-600 p-1"><Trash2 className="w-4 h-4" /></button>
+                          <td className="p-3 text-center whitespace-nowrap">
+                            <button onClick={() => toggleInternal(t)} title={t.is_internal ? 'החזר לתזרים' : 'החרג מתזרים'} className={`p-1 ml-1 ${t.is_internal ? 'text-indigo-600' : 'text-slate-400 hover:text-indigo-600'}`}>
+                              {t.is_internal ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
+                            </button>
+                            <button onClick={() => deleteTx(t.id)} title="מחק" className="text-slate-400 hover:text-rose-600 p-1"><Trash2 className="w-4 h-4" /></button>
                           </td>
                         </tr>
                       ))}
@@ -987,17 +1038,28 @@ function DonutChart({ items, total }) {
 function ReviewRow({ group, onApprove }) {
   const tx = group.sample;
   const [cat, setCat] = useState(tx.category || 'לא מסווג');
+  const isIncome = tx.tx_type === 'income';
   return (
     <div className="px-5 py-3 flex flex-wrap items-center justify-between gap-3">
       <div>
         <div className="font-semibold text-sm flex items-center gap-2">
+          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${isIncome ? 'bg-sky-100 text-sky-700' : 'bg-rose-100 text-rose-700'}`}>
+            {isIncome ? 'הכנסה' : 'הוצאה'}
+          </span>
           <span>{tx.description}</span>
-          {group.count > 1 && <span className="text-[11px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full">×{group.count}</span>}
+          {group.count > 1 && <span className="text-[11px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full">{group.count} מופעים</span>}
         </div>
-        <div className="text-xs text-slate-500">{tx.tx_date} · {tx.account}</div>
+        <div className="text-xs text-slate-500 mt-0.5">{tx.tx_date} · {tx.account}</div>
       </div>
       <div className="flex items-center gap-2">
-        <span className="font-bold text-sm">{formatNIS(group.total)}</span>
+        <div className="text-left">
+          <div className={`font-bold text-sm ${isIncome ? 'text-sky-600' : 'text-rose-600'}`}>
+            {isIncome ? '+' : '-'}{formatNIS(tx.amount)}
+          </div>
+          {group.count > 1 && (
+            <div className="text-[10px] text-slate-400">סה״כ ({group.count}): {formatNIS(group.total)}</div>
+          )}
+        </div>
         <select value={cat} onChange={(e) => setCat(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs">
           {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
         </select>
