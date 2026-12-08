@@ -10,7 +10,7 @@ import {
   CATEGORIES, autoCategorize, isInternalCreditCharge, detectSourceFromFile
 } from './lib/categorizer';
 
-const FIXED_CATEGORIES = new Set(['דיור וחשבונות', 'בריאות וביטוח', 'חינוך ומשפחה', 'מנויים ותקשורת']);
+const FIXED_CATEGORIES = new Set(['דיור וחשבונות', 'הלוואות ומימון', 'בריאות וביטוח', 'חינוך ומשפחה', 'מנויים ותקשורת']);
 
 function formatNIS(num) {
   const n = Number(num || 0);
@@ -295,6 +295,21 @@ export default function App() {
   async function deleteTx(id) {
     await supabase.from('transactions').delete().eq('id', id);
     notify('התנועה נמחקה');
+    loadAll();
+  }
+
+  async function recategorizeAll() {
+    if (!transactions.length) return;
+    let updated = 0;
+    for (const t of transactions) {
+      if (t.is_internal) continue;
+      const res = autoCategorize(t.description, t.tx_type === 'income', rules);
+      if (res.category !== 'לא מסווג' && (t.category !== res.category || t.needs_review)) {
+        await supabase.from('transactions').update({ category: res.category, needs_review: false }).eq('id', t.id);
+        updated += 1;
+      }
+    }
+    notify(`עודכנו אוטומטית ${updated} תנועות לפי המילון החדש!`);
     loadAll();
   }
 
@@ -733,6 +748,10 @@ export default function App() {
                 </label>
               </div>
               <div className="flex items-center gap-2">
+                <button onClick={recategorizeAll} className="text-xs font-medium bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-2 rounded-xl flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  סווג מחדש
+                </button>
                 <button onClick={exportCSV} className="text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-2 rounded-xl flex items-center gap-1.5">
                   <Download className="w-3.5 h-3.5" />
                   ייצוא CSV

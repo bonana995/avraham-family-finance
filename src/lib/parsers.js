@@ -93,7 +93,7 @@ export async function parseStatementFile(file) {
       if (val < 0) { amount = Math.abs(val); tx_type = 'income'; }
       else { amount = val; tx_type = 'expense'; }
     }
-    if (amount <= 0) continue;
+    if (amount < 0.01) continue;
 
     let installment_current = null;
     let installment_total = null;
