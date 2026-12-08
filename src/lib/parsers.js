@@ -23,9 +23,14 @@ function parseNum(v) {
   return isNaN(n) ? 0 : n;
 }
 
-function detectSourceFromContent(text, filename) {
-  const combined = `${filename || ''} ${text || ''}`.toLowerCase();
-  if (combined.includes('כאל') || combined.includes('cal') || combined.includes('ויזה כאל')) return 'כאל';
+function detectSource(headers, titleText, filename) {
+  const hJoined = (headers || []).join(' ');
+  // If table has bank checking columns (חובה + זכות or יתרה), it is ALWAYS a bank statement!
+  if ((hJoined.includes('חובה') && hJoined.includes('זכות')) || hJoined.includes('יתרה')) {
+    return 'מזרחי טפחות';
+  }
+  const combined = `${filename || ''} ${titleText || ''}`.toLowerCase();
+  if (combined.includes('כאל') || combined.includes('cal') || combined.includes('ויזה')) return 'כאל';
   if (combined.includes('מקס') || combined.includes('max') || combined.includes('לאומי קארד')) return 'מקס';
   if (combined.includes('מזרחי') || combined.includes('טפחות') || combined.includes('עו"ש')) return 'מזרחי טפחות';
   return null;
@@ -36,7 +41,6 @@ export async function parseStatementFile(file) {
   if (ext === 'pdf') return parsePdf(file);
 
   const buf = await file.arrayBuffer();
-  // Check if Israeli bank exported an HTML table disguised as .xls
   const headText = new TextDecoder('utf-8', { fatal: false }).decode(buf.slice(0, 600)).toLowerCase();
   let rows = [];
   if (headText.includes('<html') || headText.includes('<table')) {
@@ -51,9 +55,6 @@ export async function parseStatementFile(file) {
     rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
   }
 
-  const previewText = rows.slice(0, 15).map((r) => r.join(' ')).join(' ');
-  const detectedSource = detectSourceFromContent(previewText, file.name);
-
   let headerIdx = rows.findIndex((r) => {
     const j = r.join(' ');
     return j.includes('תאריך') && (j.includes('סכום') || j.includes('חובה') || j.includes('זכות') || j.includes('שם בית עסק') || j.includes('תיאור'));
@@ -61,6 +62,9 @@ export async function parseStatementFile(file) {
   if (headerIdx === -1) headerIdx = 0;
 
   const headers = (rows[headerIdx] || []).map((h) => String(h || '').trim());
+  const titleText = rows.slice(0, headerIdx).map((r) => r.join(' ')).join(' ');
+  const detectedSource = detectSource(headers, titleText, file.name);
+
   const findCol = (keys) => headers.findIndex((h) => keys.some((k) => h.includes(k)));
   const dateCol = findCol(['תאריך עסקה', 'תאריך']);
   const descCol = findCol(['שם בית עסק', 'תיאור', 'פרטים', 'תנועה']);
@@ -126,7 +130,7 @@ async function parsePdf(file) {
       });
   }
 
-  const detectedSource = detectSourceFromContent(lines.slice(0, 20).join(' '), file.name);
+  const detectedSource = detectSource([], lines.slice(0, 5).join(' '), file.name);
   const results = [];
   const dateRegex = /(\d{2}[\/\.\-]\d{2}[\/\.\-]\d{2,4})/;
   const amountRegex = /(-?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?)\s*₪?/g;

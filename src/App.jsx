@@ -92,7 +92,12 @@ export default function App() {
       supabase.from('budgets').select('*'),
       supabase.from('savings_goals').select('*').order('created_at', { ascending: true }),
     ]);
-    setTransactions(txRes.data || []);
+    const loadedTx = txRes.data || [];
+    setTransactions(loadedTx);
+    if (loadedTx.length > 0) {
+      const months = Array.from(new Set(loadedTx.map((t) => (t.tx_date || '').slice(0, 7)).filter(Boolean))).sort().reverse();
+      if (months[0]) setFilterMonth((prev) => (prev === 'all' ? months[0] : prev));
+    }
     setRules(ruleRes.data || []);
     setBudgets(budRes.data || []);
     setGoals(goalRes.data || []);
@@ -133,7 +138,18 @@ export default function App() {
       .reduce((s, t) => s + Number(t.amount) * (t.installment_total - t.installment_current), 0);
   }, [transactions]);
 
-  const reviewItems = useMemo(() => transactions.filter((t) => t.needs_review && !t.is_internal), [transactions]);
+  const reviewGroups = useMemo(() => {
+    const items = transactions.filter((t) => t.needs_review && !t.is_internal);
+    const map = {};
+    items.forEach((t) => {
+      const key = (t.description || '').trim();
+      if (!map[key]) map[key] = { key, sample: t, count: 0, total: 0, ids: [] };
+      map[key].count += 1;
+      map[key].total += Number(t.amount);
+      map[key].ids.push(t.id);
+    });
+    return Object.values(map).sort((a, b) => b.total - a.total);
+  }, [transactions]);
 
   const monthlyTrend = useMemo(() => {
     const map = {};
@@ -225,8 +241,9 @@ export default function App() {
     }
   }
 
-  async function updateCategory(tx, newCat) {
-    await supabase.from('transactions').update({ category: newCat, needs_review: false }).eq('id', tx.id);
+  async function updateCategory(tx, newCat, ids = null) {
+    const targetIds = ids && ids.length ? ids : [tx.id];
+    await supabase.from('transactions').update({ category: newCat, needs_review: false }).in('id', targetIds);
     if (householdId && tx.description) {
       await supabase.from('category_rules').upsert(
         { household_id: householdId, keyword: tx.description.trim(), category: newCat },
@@ -472,18 +489,18 @@ export default function App() {
               </div>
             </div>
 
-            {reviewItems.length > 0 && (
+            {reviewGroups.length > 0 && (
               <div className="bg-white rounded-2xl border border-amber-200 shadow-sm overflow-hidden">
                 <div className="px-5 py-3 bg-amber-50 border-b border-amber-100 flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Sparkles className="w-4 h-4 text-amber-600" />
-                    <span className="font-bold text-sm">לבדיקה ואישור מהיר ({reviewItems.length})</span>
+                    <span className="font-bold text-sm">לבדיקה ואישור מהיר ({reviewGroups.length} עסקים)</span>
                   </div>
-                  <span className="text-xs text-slate-500">בחירת קטגוריה תישמר אוטומטית לפעם הבאה</span>
+                  <span className="text-xs text-slate-500">אישור אחד מסווג את כל המופעים וזוכר לפעם הבאה</span>
                 </div>
                 <div className="divide-y divide-slate-100">
-                  {reviewItems.slice(0, 6).map((t) => (
-                    <ReviewRow key={t.id} tx={t} onApprove={updateCategory} />
+                  {reviewGroups.slice(0, 6).map((g) => (
+                    <ReviewRow key={g.key} group={g} onApprove={updateCategory} />
                   ))}
                 </div>
               </div>
@@ -826,20 +843,24 @@ export default function App() {
   );
 }
 
-function ReviewRow({ tx, onApprove }) {
+function ReviewRow({ group, onApprove }) {
+  const tx = group.sample;
   const [cat, setCat] = useState(tx.category || 'לא מסווג');
   return (
     <div className="px-5 py-3 flex flex-wrap items-center justify-between gap-3">
       <div>
-        <div className="font-semibold text-sm">{tx.description}</div>
+        <div className="font-semibold text-sm flex items-center gap-2">
+          <span>{tx.description}</span>
+          {group.count > 1 && <span className="text-[11px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full">×{group.count}</span>}
+        </div>
         <div className="text-xs text-slate-500">{tx.tx_date} · {tx.account}</div>
       </div>
       <div className="flex items-center gap-2">
-        <span className="font-bold text-sm">{formatNIS(tx.amount)}</span>
+        <span className="font-bold text-sm">{formatNIS(group.total)}</span>
         <select value={cat} onChange={(e) => setCat(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs">
           {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
         </select>
-        <button onClick={() => onApprove(tx, cat)} className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1">
+        <button onClick={() => onApprove(tx, cat, group.ids)} className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1">
           <Check className="w-3.5 h-3.5" />
           אשר
         </button>
