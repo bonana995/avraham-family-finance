@@ -23,24 +23,47 @@ function parseNum(v) {
   return isNaN(n) ? 0 : n;
 }
 
+function detectSourceFromContent(text, filename) {
+  const combined = `${filename || ''} ${text || ''}`.toLowerCase();
+  if (combined.includes('כאל') || combined.includes('cal') || combined.includes('ויזה כאל')) return 'כאל';
+  if (combined.includes('מקס') || combined.includes('max') || combined.includes('לאומי קארד')) return 'מקס';
+  if (combined.includes('מזרחי') || combined.includes('טפחות') || combined.includes('עו"ש')) return 'מזרחי טפחות';
+  return null;
+}
+
 export async function parseStatementFile(file) {
   const ext = file.name.split('.').pop().toLowerCase();
   if (ext === 'pdf') return parsePdf(file);
+
   const buf = await file.arrayBuffer();
-  const wb = XLSX.read(buf, { type: 'array', cellDates: true });
-  const sheet = wb.Sheets[wb.SheetNames[0]];
-  const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+  // Check if Israeli bank exported an HTML table disguised as .xls
+  const headText = new TextDecoder('utf-8', { fatal: false }).decode(buf.slice(0, 600)).toLowerCase();
+  let rows = [];
+  if (headText.includes('<html') || headText.includes('<table')) {
+    const htmlStr = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+    const doc = new DOMParser().parseFromString(htmlStr, 'text/html');
+    rows = Array.from(doc.querySelectorAll('tr')).map((tr) =>
+      Array.from(tr.querySelectorAll('th, td')).map((td) => td.textContent.trim())
+    );
+  } else {
+    const wb = XLSX.read(buf, { type: 'array', cellDates: true });
+    const sheet = wb.Sheets[wb.SheetNames[0]];
+    rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+  }
+
+  const previewText = rows.slice(0, 15).map((r) => r.join(' ')).join(' ');
+  const detectedSource = detectSourceFromContent(previewText, file.name);
 
   let headerIdx = rows.findIndex((r) => {
     const j = r.join(' ');
-    return j.includes('תאריך') && (j.includes('סכום') || j.includes('חובה') || j.includes('זכות') || j.includes('שם בית עסק'));
+    return j.includes('תאריך') && (j.includes('סכום') || j.includes('חובה') || j.includes('זכות') || j.includes('שם בית עסק') || j.includes('תיאור'));
   });
   if (headerIdx === -1) headerIdx = 0;
 
-  const headers = rows[headerIdx].map((h) => String(h || '').trim());
+  const headers = (rows[headerIdx] || []).map((h) => String(h || '').trim());
   const findCol = (keys) => headers.findIndex((h) => keys.some((k) => h.includes(k)));
   const dateCol = findCol(['תאריך עסקה', 'תאריך']);
-  const descCol = findCol(['שם בית עסק', 'תיאור', 'פרטים']);
+  const descCol = findCol(['שם בית עסק', 'תיאור', 'פרטים', 'תנועה']);
   const debitCol = findCol(['חובה']);
   const creditCol = findCol(['זכות']);
   const chargeCol = findCol(['סכום חיוב', 'סכום החיוב', 'סכום']);
@@ -79,7 +102,7 @@ export async function parseStatementFile(file) {
 
     out.push({ tx_date, description, amount, tx_type, installment_current, installment_total });
   }
-  return out;
+  return { rows: out, detectedSource };
 }
 
 async function parsePdf(file) {
@@ -103,6 +126,7 @@ async function parsePdf(file) {
       });
   }
 
+  const detectedSource = detectSourceFromContent(lines.slice(0, 20).join(' '), file.name);
   const results = [];
   const dateRegex = /(\d{2}[\/\.\-]\d{2}[\/\.\-]\d{2,4})/;
   const amountRegex = /(-?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?)\s*₪?/g;
@@ -117,5 +141,5 @@ async function parsePdf(file) {
       }
     }
   });
-  return results;
+  return { rows: results, detectedSource };
 }

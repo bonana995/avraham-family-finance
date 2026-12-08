@@ -2,13 +2,15 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Wallet, LayoutDashboard, UploadCloud, ListFilter, Target,
   Plus, Search, Trash2, Sparkles, ArrowDownLeft, ArrowUpRight,
-  Scale, CreditCard, LogOut, X, Check
+  Scale, CreditCard, LogOut, X, Check, Download, Eraser
 } from 'lucide-react';
 import { supabase } from './lib/supabase';
 import { parseStatementFile } from './lib/parsers';
 import {
   CATEGORIES, autoCategorize, isInternalCreditCharge, detectSourceFromFile
 } from './lib/categorizer';
+
+const FIXED_CATEGORIES = new Set(['דיור וחשבונות', 'בריאות וביטוח', 'חינוך ומשפחה', 'מנויים ותקשורת']);
 
 function formatNIS(num) {
   const n = Number(num || 0);
@@ -53,6 +55,8 @@ export default function App() {
 
   const [showAddGoal, setShowAddGoal] = useState(false);
   const [newGoal, setNewGoal] = useState({ title: '', target_amount: '', current_amount: '0' });
+  const [clearAccountModal, setClearAccountModal] = useState(false);
+  const [accountToClear, setAccountToClear] = useState('מזרחי טפחות');
 
   function notify(msg, type = 'success') {
     setToast({ msg, type });
@@ -118,6 +122,8 @@ export default function App() {
   const visibleForKPI = useMemo(() => filteredTx.filter((t) => !t.is_internal), [filteredTx]);
   const income = useMemo(() => visibleForKPI.filter((t) => t.tx_type === 'income').reduce((s, t) => s + Number(t.amount), 0), [visibleForKPI]);
   const expense = useMemo(() => visibleForKPI.filter((t) => t.tx_type === 'expense').reduce((s, t) => s + Number(t.amount), 0), [visibleForKPI]);
+  const fixedExpense = useMemo(() => visibleForKPI.filter((t) => t.tx_type === 'expense' && FIXED_CATEGORIES.has(t.category)).reduce((s, t) => s + Number(t.amount), 0), [visibleForKPI]);
+  const variableExpense = Math.max(0, expense - fixedExpense);
   const net = income - expense;
   const savingsRate = income > 0 ? Math.round((net / income) * 100) : 0;
 
@@ -157,12 +163,14 @@ export default function App() {
   async function handleFileSelect(file) {
     if (!file || !householdId) return;
     try {
-      const rows = await parseStatementFile(file);
+      const { rows, detectedSource } = await parseStatementFile(file);
       if (!rows.length) {
         notify('לא נמצאו שורות תקינות בקובץ', 'error');
         return;
       }
-      const source = detectSourceFromFile(file.name, importSource);
+      const source = importSource !== 'auto'
+        ? importSource
+        : (detectedSource || detectSourceFromFile(file.name, 'auto'));
       const existingHashes = new Set(transactions.map((t) => t.external_hash));
 
       const prepared = rows.map((r, i) => {
@@ -233,6 +241,32 @@ export default function App() {
     await supabase.from('transactions').delete().eq('id', id);
     notify('התנועה נמחקה');
     loadAll();
+  }
+
+  async function clearAccountTransactions() {
+    if (!householdId) return;
+    await supabase.from('transactions').delete().eq('household_id', householdId).eq('account', accountToClear);
+    setClearAccountModal(false);
+    notify(`כל התנועות של ${accountToClear} נמחקו`);
+    loadAll();
+  }
+
+  function exportCSV() {
+    const rows = filteredTx.map((t) => [
+      t.tx_date,
+      `"${(t.description || '').replace(/"/g, '""')}"`,
+      t.account,
+      t.category,
+      t.tx_type === 'income' ? t.amount : -t.amount,
+    ]);
+    const csv = '\uFEFFתאריך,תיאור,חשבון,קטגוריה,סכום\n' + rows.map((r) => r.join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `zugi-finance-${filterMonth}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   }
 
   async function saveManualTx(e) {
@@ -315,7 +349,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Header */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -359,7 +392,6 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile Nav */}
         <div className="md:hidden border-t border-slate-100 px-2 py-1.5 flex justify-around bg-white">
           {[
             { id: 'dashboard', label: 'דשבורד' },
@@ -378,7 +410,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Toast */}
       {toast && (
         <div className={`fixed bottom-4 left-4 z-50 px-4 py-3 rounded-xl shadow-lg text-sm font-medium text-white ${
           toast.type === 'error' ? 'bg-rose-600' : toast.type === 'info' ? 'bg-slate-800' : 'bg-emerald-600'
@@ -388,7 +419,6 @@ export default function App() {
       )}
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
-        {/* Global Filters */}
         {(activeTab === 'dashboard' || activeTab === 'transactions') && (
           <div className="bg-white p-3.5 rounded-2xl border border-slate-200 flex flex-wrap items-center justify-between gap-3 shadow-sm">
             <div className="flex flex-wrap items-center gap-2.5">
@@ -407,7 +437,6 @@ export default function App() {
           </div>
         )}
 
-        {/* DASHBOARD */}
         {activeTab === 'dashboard' && (
           <div className="space-y-6">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -424,6 +453,7 @@ export default function App() {
                   <ArrowUpRight className="w-5 h-5 text-rose-600" />
                 </div>
                 <div className="text-2xl font-extrabold text-rose-600">{formatNIS(expense)}</div>
+                <div className="text-[11px] text-slate-400 mt-1">קבועות: {formatNIS(fixedExpense)} · משתנות: {formatNIS(variableExpense)}</div>
               </div>
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between mb-2">
@@ -442,7 +472,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Copilot-Style Review Queue */}
             {reviewItems.length > 0 && (
               <div className="bg-white rounded-2xl border border-amber-200 shadow-sm overflow-hidden">
                 <div className="px-5 py-3 bg-amber-50 border-b border-amber-100 flex items-center justify-between">
@@ -460,7 +489,6 @@ export default function App() {
               </div>
             )}
 
-            {/* Charts */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
               <div className="lg:col-span-2 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <h2 className="font-bold mb-4">הכנסות מול הוצאות לפי חודש</h2>
@@ -508,17 +536,16 @@ export default function App() {
           </div>
         )}
 
-        {/* IMPORT */}
         {activeTab === 'import' && (
           <div className="space-y-6">
             <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
               <h2 className="text-xl font-bold">ייבוא אקסל, CSV או PDF</h2>
-              <p className="text-sm text-slate-500">מזהה אוטומטית עמודות בעברית, מנטרל כפילויות ומפריד תשלומים בכרטיס אשראי.</p>
+              <p className="text-sm text-slate-500">מזהה אוטומטית עמודות בעברית (כולל קובצי HTML-XLS של בנקים), מנטרל כפילויות ומפריד תשלומים בכרטיס אשראי.</p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">מקור הקובץ</label>
                   <select value={importSource} onChange={(e) => setImportSource(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm">
-                    <option value="auto">זיהוי אוטומטי לפי שם הקובץ</option>
+                    <option value="auto">זיהוי אוטומטי (מתוכן ושם הקובץ)</option>
                     <option value="מזרחי טפחות">בנק מזרחי טפחות</option>
                     <option value="כאל">כרטיס אשראי כאל</option>
                     <option value="מקס">כרטיס אשראי מקס</option>
@@ -583,22 +610,33 @@ export default function App() {
           </div>
         )}
 
-        {/* TRANSACTIONS */}
         {activeTab === 'transactions' && (
           <div className="space-y-4">
-            <div className="bg-white p-4 rounded-2xl border border-slate-200 flex flex-wrap items-center gap-3 shadow-sm">
-              <div className="relative flex-1 min-w-[200px]">
-                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-                <input type="text" value={txSearch} onChange={(e) => setTxSearch(e.target.value)} placeholder="חיפוש בית עסק..." className="w-full bg-slate-50 border border-slate-200 rounded-xl pr-9 pl-3 py-2 text-sm" />
+            <div className="bg-white p-4 rounded-2xl border border-slate-200 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+              <div className="flex flex-wrap items-center gap-3 flex-1">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                  <input type="text" value={txSearch} onChange={(e) => setTxSearch(e.target.value)} placeholder="חיפוש בית עסק..." className="w-full bg-slate-50 border border-slate-200 rounded-xl pr-9 pl-3 py-2 text-sm" />
+                </div>
+                <select value={txCatFilter} onChange={(e) => setTxCatFilter(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm">
+                  <option value="all">כל הקטגוריות</option>
+                  {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
+                </select>
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-600">
+                  <input type="checkbox" checked={showInternal} onChange={(e) => setShowInternal(e.target.checked)} />
+                  הצג העברות פנימיות
+                </label>
               </div>
-              <select value={txCatFilter} onChange={(e) => setTxCatFilter(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm">
-                <option value="all">כל הקטגוריות</option>
-                {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
-              </select>
-              <label className="flex items-center gap-2 text-xs font-medium text-slate-600">
-                <input type="checkbox" checked={showInternal} onChange={(e) => setShowInternal(e.target.checked)} />
-                הצג העברות פנימיות
-              </label>
+              <div className="flex items-center gap-2">
+                <button onClick={exportCSV} className="text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-2 rounded-xl flex items-center gap-1.5">
+                  <Download className="w-3.5 h-3.5" />
+                  ייצוא CSV
+                </button>
+                <button onClick={() => setClearAccountModal(true)} className="text-xs font-medium bg-rose-50 hover:bg-rose-100 text-rose-700 px-3 py-2 rounded-xl flex items-center gap-1.5">
+                  <Eraser className="w-3.5 h-3.5" />
+                  ניקוי לפי חשבון
+                </button>
+              </div>
             </div>
 
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
@@ -646,7 +684,6 @@ export default function App() {
           </div>
         )}
 
-        {/* BUDGETS & GOALS */}
         {activeTab === 'budgets' && (
           <div className="space-y-6">
             <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
@@ -719,7 +756,6 @@ export default function App() {
         )}
       </main>
 
-      {/* Modal: Manual Tx */}
       {showAddTx && (
         <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
           <form onSubmit={saveManualTx} className="bg-white rounded-2xl max-w-md w-full p-6 space-y-3 shadow-xl">
@@ -754,7 +790,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Modal: Goal */}
       {showAddGoal && (
         <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
           <form onSubmit={createGoal} className="bg-white rounded-2xl max-w-sm w-full p-6 space-y-3 shadow-xl">
@@ -767,6 +802,24 @@ export default function App() {
               <button type="submit" className="px-4 py-2 rounded-xl text-sm font-semibold bg-slate-900 text-white">שמור</button>
             </div>
           </form>
+        </div>
+      )}
+
+      {clearAccountModal && (
+        <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-6 space-y-4 shadow-xl">
+            <h3 className="font-bold text-lg">ניקוי תנועות לפי חשבון</h3>
+            <p className="text-xs text-slate-500">בחרו את החשבון שממנו תרצו למחוק את כל התנועות כדי לטעון מחדש בצורה נקייה:</p>
+            <select value={accountToClear} onChange={(e) => setAccountToClear(e.target.value)} className="w-full border rounded-xl px-3 py-2 text-sm">
+              <option value="מזרחי טפחות">בנק מזרחי טפחות</option>
+              <option value="כאל">כרטיס כאל</option>
+              <option value="מקס">כרטיס מקס</option>
+            </select>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setClearAccountModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
+              <button type="button" onClick={clearAccountTransactions} className="px-4 py-2 rounded-xl text-sm font-semibold bg-rose-600 text-white">מחק חשבון זה</button>
+            </div>
+          </div>
         </div>
       )}
     </div>
