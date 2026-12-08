@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Wallet, LayoutDashboard, UploadCloud, ListFilter, Target,
   Plus, Search, Trash2, Sparkles, ArrowDownLeft, ArrowUpRight,
-  Scale, CreditCard, LogOut, X, Check, Download, Eraser
+  Scale, CreditCard, LogOut, X, Check, Download, Eraser, TrendingUp, Store
 } from 'lucide-react';
 import { supabase } from './lib/supabase';
 import { parseStatementFile } from './lib/parsers';
@@ -14,7 +14,7 @@ const FIXED_CATEGORIES = new Set(['דיור וחשבונות', 'בריאות ו�
 
 function formatNIS(num) {
   const n = Number(num || 0);
-  const abs = Math.abs(n).toLocaleString('he-IL', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+  const abs = Math.abs(n).toLocaleString('he-IL', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
   return (n < 0 ? '-' : '') + '₪' + abs;
 }
 
@@ -137,6 +137,44 @@ export default function App() {
       .filter((t) => t.installment_total && t.installment_current && t.installment_total > t.installment_current)
       .reduce((s, t) => s + Number(t.amount) * (t.installment_total - t.installment_current), 0);
   }, [transactions]);
+
+  // Smart Insights & Top Merchants
+  const insights = useMemo(() => {
+    const idx = availableMonths.indexOf(filterMonth);
+    const prevMonth = idx >= 0 && idx + 1 < availableMonths.length ? availableMonths[idx + 1] : null;
+    let prevExpense = 0;
+    let biggestJump = null;
+
+    if (prevMonth) {
+      const prevTx = transactions.filter((t) => !t.is_internal && t.tx_type === 'expense' && (t.tx_date || '').startsWith(prevMonth));
+      prevExpense = prevTx.reduce((s, t) => s + Number(t.amount), 0);
+
+      const curByCat = {};
+      const prevByCat = {};
+      visibleForKPI.filter((t) => t.tx_type === 'expense').forEach((t) => { curByCat[t.category] = (curByCat[t.category] || 0) + Number(t.amount); });
+      prevTx.forEach((t) => { prevByCat[t.category] = (prevByCat[t.category] || 0) + Number(t.amount); });
+
+      Object.keys(curByCat).forEach((cat) => {
+        const diff = curByCat[cat] - (prevByCat[cat] || 0);
+        if (!biggestJump || diff > biggestJump.diff) {
+          biggestJump = { cat, diff };
+        }
+      });
+    }
+
+    const merchMap = {};
+    visibleForKPI.filter((t) => t.tx_type === 'expense').forEach((t) => {
+      const name = (t.description || '').trim();
+      if (!name) return;
+      if (!merchMap[name]) merchMap[name] = { name, total: 0, count: 0 };
+      merchMap[name].total += Number(t.amount);
+      merchMap[name].count += 1;
+    });
+    const topMerchants = Object.values(merchMap).sort((a, b) => b.total - a.total).slice(0, 3);
+
+    const diffPct = prevExpense > 0 ? Math.round(((expense - prevExpense) / prevExpense) * 100) : null;
+    return { prevMonth, prevExpense, diffPct, biggestJump, topMerchants };
+  }, [availableMonths, filterMonth, transactions, visibleForKPI, expense]);
 
   const reviewGroups = useMemo(() => {
     const items = transactions.filter((t) => t.needs_review && !t.is_internal);
@@ -345,7 +383,7 @@ export default function App() {
       <div className="min-h-screen flex items-center justify-center p-4 bg-slate-100">
         <form onSubmit={handleLogin} className="bg-white p-7 rounded-2xl shadow-lg max-w-sm w-full space-y-4 border border-slate-200">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+            <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center">
               <Wallet className="w-5 h-5" />
             </div>
             <div>
@@ -356,7 +394,7 @@ export default function App() {
           {authError && <p className="text-xs text-rose-600 bg-rose-50 p-2.5 rounded-xl">{authError}</p>}
           <input type="email" required placeholder="אימייל" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm" />
           <input type="password" required placeholder="סיסמה" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm" />
-          <button type="submit" className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 rounded-xl font-semibold text-sm transition">כניסה למערכת</button>
+          <button type="submit" className="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-2.5 rounded-xl font-semibold text-sm transition">כניסה למערכת</button>
         </form>
       </div>
     );
@@ -369,7 +407,7 @@ export default function App() {
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+            <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-sm">
               <Wallet className="w-5 h-5" />
             </div>
             <div>
@@ -399,7 +437,7 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2">
-            <button onClick={() => setShowAddTx(true)} className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1">
+            <button onClick={() => setShowAddTx(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1 shadow-sm">
               <Plus className="w-4 h-4" />
               <span className="hidden sm:inline">תנועה חדשה</span>
             </button>
@@ -429,7 +467,7 @@ export default function App() {
 
       {toast && (
         <div className={`fixed bottom-4 left-4 z-50 px-4 py-3 rounded-xl shadow-lg text-sm font-medium text-white ${
-          toast.type === 'error' ? 'bg-rose-600' : toast.type === 'info' ? 'bg-slate-800' : 'bg-emerald-600'
+          toast.type === 'error' ? 'bg-rose-600' : toast.type === 'info' ? 'bg-slate-800' : 'bg-indigo-600'
         }`}>
           {toast.msg}
         </div>
@@ -460,9 +498,9 @@ export default function App() {
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between mb-2">
                   <span className="text-sm text-slate-500">הכנסות</span>
-                  <ArrowDownLeft className="w-5 h-5 text-emerald-600" />
+                  <ArrowDownLeft className="w-5 h-5 text-sky-600" />
                 </div>
-                <div className="text-2xl font-extrabold text-emerald-600">{formatNIS(income)}</div>
+                <div className="text-2xl font-extrabold text-sky-600">{formatNIS(income)}</div>
               </div>
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between mb-2">
@@ -475,9 +513,9 @@ export default function App() {
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between mb-2">
                   <span className="text-sm text-slate-500">תזרים נטו</span>
-                  <Scale className="w-5 h-5 text-blue-600" />
+                  <Scale className="w-5 h-5 text-indigo-600" />
                 </div>
-                <div className={`text-2xl font-extrabold ${net >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{formatNIS(net)}</div>
+                <div className={`text-2xl font-extrabold ${net >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>{formatNIS(net)}</div>
                 <div className="text-xs text-slate-400 mt-1">שיעור חיסכון: {savingsRate}%</div>
               </div>
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
@@ -489,11 +527,54 @@ export default function App() {
               </div>
             </div>
 
+            {/* Smart Insights & Top 3 Merchants */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="bg-gradient-to-br from-indigo-600 to-slate-900 text-white p-5 rounded-2xl shadow-sm flex flex-col justify-between gap-3">
+                <div className="flex items-center gap-2 text-indigo-200 text-xs font-semibold">
+                  <TrendingUp className="w-4 h-4" />
+                  <span>תובנות חודשיות אוטומטיות</span>
+                </div>
+                <div className="space-y-1.5 text-sm">
+                  {insights.prevMonth && insights.diffPct !== null ? (
+                    <p>
+                      הוצאות החודש {insights.diffPct > 0 ? `גבוהות ב-${insights.diffPct}%` : `נמוכות ב-${Math.abs(insights.diffPct)}%`} לעומת {insights.prevMonth} ({formatNIS(insights.prevExpense)}).
+                    </p>
+                  ) : (
+                    <p>העלו לפחות שני חודשים כדי לקבל השוואת מגמה מול חודש קודם.</p>
+                  )}
+                  {insights.biggestJump && insights.biggestJump.diff > 0 && (
+                    <p className="text-indigo-100 text-xs">
+                      הקפיצה הבולטת החודש: <strong>{insights.biggestJump.cat}</strong> (+{formatNIS(insights.biggestJump.diff)}).
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+                <div className="flex items-center gap-2 text-slate-500 text-xs font-semibold mb-3">
+                  <Store className="w-4 h-4 text-indigo-600" />
+                  <span>3 בתי העסק המובילים בתקופה זו</span>
+                </div>
+                {insights.topMerchants.length === 0 ? (
+                  <p className="text-xs text-slate-400">אין מספיק נתונים עדיין</p>
+                ) : (
+                  <div className="space-y-2">
+                    {insights.topMerchants.map((m, idx) => (
+                      <div key={m.name} className="flex items-center justify-between text-sm">
+                        <span className="truncate font-medium text-slate-800">{idx + 1}. {m.name} <span className="text-xs text-slate-400">({m.count})</span></span>
+                        <span className="font-bold text-slate-900">{formatNIS(m.total)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
             {reviewGroups.length > 0 && (
-              <div className="bg-white rounded-2xl border border-amber-200 shadow-sm overflow-hidden">
-                <div className="px-5 py-3 bg-amber-50 border-b border-amber-100 flex items-center justify-between">
+              <div className="bg-white rounded-2xl border border-indigo-200 shadow-sm overflow-hidden">
+                <div className="px-5 py-3 bg-indigo-50/70 border-b border-indigo-100 flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-amber-600" />
+                    <Sparkles className="w-4 h-4 text-indigo-600" />
                     <span className="font-bold text-sm">לבדיקה ואישור מהיר ({reviewGroups.length} עסקים)</span>
                   </div>
                   <span className="text-xs text-slate-500">אישור אחד מסווג את כל המופעים וזוכר לפעם הבאה</span>
@@ -508,7 +589,13 @@ export default function App() {
 
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
               <div className="lg:col-span-2 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-                <h2 className="font-bold mb-4">הכנסות מול הוצאות לפי חודש</h2>
+                <div className="flex items-center justify-between mb-4">
+                  <h2 className="font-bold">הכנסות מול הוצאות לפי חודש</h2>
+                  <div className="flex items-center gap-3 text-xs">
+                    <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-sky-500 inline-block" /> הכנסות</span>
+                    <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-rose-500 inline-block" /> הוצאות</span>
+                  </div>
+                </div>
                 {monthlyTrend.length === 0 ? (
                   <p className="text-sm text-slate-400 py-12 text-center">העלו קובץ כדי לראות מגמה חודשית</p>
                 ) : (
@@ -516,7 +603,7 @@ export default function App() {
                     {monthlyTrend.map((m) => (
                       <div key={m.month} className="flex-1 flex flex-col items-center gap-2 h-full justify-end">
                         <div className="w-full flex items-end justify-center gap-1.5 h-48">
-                          <div className="w-5 sm:w-7 bg-emerald-500 rounded-t-md transition-all" style={{ height: `${Math.max(4, (m.income / maxTrend) * 100)}%` }} title={`הכנסות: ${formatNIS(m.income)}`} />
+                          <div className="w-5 sm:w-7 bg-sky-500 rounded-t-md transition-all" style={{ height: `${Math.max(4, (m.income / maxTrend) * 100)}%` }} title={`הכנסות: ${formatNIS(m.income)}`} />
                           <div className="w-5 sm:w-7 bg-rose-500 rounded-t-md transition-all" style={{ height: `${Math.max(4, (m.expense / maxTrend) * 100)}%` }} title={`הוצאות: ${formatNIS(m.expense)}`} />
                         </div>
                         <span className="text-xs text-slate-500 font-medium">{m.month}</span>
@@ -531,21 +618,22 @@ export default function App() {
                 {categoryBreakdown.length === 0 ? (
                   <p className="text-sm text-slate-400 py-12 text-center">אין הוצאות בתקופה זו</p>
                 ) : (
-                  <div className="space-y-3">
-                    {categoryBreakdown.slice(0, 7).map((item) => {
-                      const pct = expense > 0 ? Math.round((item.value / expense) * 100) : 0;
-                      return (
-                        <div key={item.cat}>
-                          <div className="flex justify-between text-xs font-medium mb-1">
-                            <span>{item.meta.icon} {item.cat}</span>
+                  <div className="space-y-4">
+                    <DonutChart items={categoryBreakdown} total={expense} />
+                    <div className="space-y-2.5">
+                      {categoryBreakdown.slice(0, 6).map((item) => {
+                        const pct = expense > 0 ? Math.round((item.value / expense) * 100) : 0;
+                        return (
+                          <div key={item.cat} className="flex items-center justify-between text-xs">
+                            <span className="flex items-center gap-1.5 font-medium">
+                              <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: item.meta.color }} />
+                              {item.meta.icon} {item.cat}
+                            </span>
                             <span className="font-bold">{formatNIS(item.value)} ({pct}%)</span>
                           </div>
-                          <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
-                            <div className="h-full rounded-full" style={{ width: `${pct}%`, backgroundColor: item.meta.color }} />
-                          </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </div>
@@ -577,8 +665,8 @@ export default function App() {
                   </select>
                 </div>
               </div>
-              <label className="block border-2 border-dashed border-slate-300 hover:border-emerald-500 rounded-2xl p-8 text-center cursor-pointer bg-slate-50/50 transition">
-                <UploadCloud className="w-8 h-8 text-emerald-600 mx-auto mb-2" />
+              <label className="block border-2 border-dashed border-slate-300 hover:border-indigo-500 rounded-2xl p-8 text-center cursor-pointer bg-slate-50/50 transition">
+                <UploadCloud className="w-8 h-8 text-indigo-600 mx-auto mb-2" />
                 <span className="text-sm font-semibold block">לחצו לבחירת קובץ Excel, CSV או PDF</span>
                 <input type="file" accept=".xlsx,.xls,.csv,.pdf" onChange={(e) => handleFileSelect(e.target.files?.[0])} className="hidden" />
               </label>
@@ -593,7 +681,7 @@ export default function App() {
                   </div>
                   <div className="flex gap-2">
                     <button onClick={() => setPendingRows([])} className="px-4 py-2 rounded-xl text-sm text-slate-600 hover:bg-slate-100">ביטול</button>
-                    <button onClick={confirmImport} className="px-4 py-2 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700">אישור ושמירה לענן</button>
+                    <button onClick={confirmImport} className="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700">אישור ושמירה לענן</button>
                   </div>
                 </div>
                 <div className="overflow-x-auto max-h-96">
@@ -686,7 +774,7 @@ export default function App() {
                               {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
                             </select>
                           </td>
-                          <td className={`p-3 text-left font-bold ${t.tx_type === 'income' ? 'text-emerald-600' : ''}`}>
+                          <td className={`p-3 text-left font-bold ${t.tx_type === 'income' ? 'text-sky-600' : ''}`}>
                             {t.tx_type === 'income' ? '+' : '-'}{formatNIS(t.amount)}
                           </td>
                           <td className="p-3 text-center">
@@ -719,7 +807,7 @@ export default function App() {
                         <span className={rawPct >= 100 ? 'text-rose-600' : 'text-slate-600'}>{rawPct}%</span>
                       </div>
                       <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden mb-2">
-                        <div className={`h-full rounded-full ${rawPct >= 100 ? 'bg-rose-500' : rawPct >= 80 ? 'bg-amber-500' : 'bg-emerald-500'}`} style={{ width: `${pct}%` }} />
+                        <div className={`h-full rounded-full ${rawPct >= 100 ? 'bg-rose-500' : rawPct >= 80 ? 'bg-amber-500' : 'bg-indigo-600'}`} style={{ width: `${pct}%` }} />
                       </div>
                       <div className="flex justify-between items-center text-xs text-slate-600">
                         <span>הוצאה: <strong>{formatNIS(spent)}</strong></span>
@@ -754,14 +842,14 @@ export default function App() {
                       <div key={g.id} className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 space-y-2.5">
                         <div className="flex justify-between font-bold">
                           <span>{g.title}</span>
-                          <span className="text-xs bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">{pct}%</span>
+                          <span className="text-xs bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-full">{pct}%</span>
                         </div>
                         <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
-                          <div className="h-full bg-emerald-600 rounded-full" style={{ width: `${pct}%` }} />
+                          <div className="h-full bg-indigo-600 rounded-full" style={{ width: `${pct}%` }} />
                         </div>
                         <div className="flex justify-between text-xs text-slate-600">
                           <span>{formatNIS(g.current_amount)} מתוך {formatNIS(g.target_amount)}</span>
-                          <button onClick={() => depositGoal(g)} className="text-emerald-700 font-semibold hover:underline">+ הפקד ₪500</button>
+                          <button onClick={() => depositGoal(g)} className="text-indigo-700 font-semibold hover:underline">+ הפקד ₪500</button>
                         </div>
                       </div>
                     );
@@ -801,7 +889,7 @@ export default function App() {
             </select>
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowAddTx(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
-              <button type="submit" className="px-5 py-2 rounded-xl text-sm font-semibold bg-emerald-600 text-white">שמור</button>
+              <button type="submit" className="px-5 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white">שמור</button>
             </div>
           </form>
         </div>
@@ -843,6 +931,40 @@ export default function App() {
   );
 }
 
+function DonutChart({ items, total }) {
+  const size = 140;
+  const stroke = 20;
+  const radius = (size - stroke) / 2;
+  const circumference = 2 * Math.PI * radius;
+  let offset = 0;
+
+  return (
+    <div className="flex justify-center">
+      <svg width={size} height={size} className="-rotate-90">
+        {items.slice(0, 6).map((item) => {
+          const pct = total > 0 ? item.value / total : 0;
+          const dash = pct * circumference;
+          const seg = (
+            <circle
+              key={item.cat}
+              cx={size / 2}
+              cy={size / 2}
+              r={radius}
+              fill="transparent"
+              stroke={item.meta.color}
+              strokeWidth={stroke}
+              strokeDasharray={`${dash} ${circumference - dash}`}
+              strokeDashoffset={-offset}
+            />
+          );
+          offset += dash;
+          return seg;
+        })}
+      </svg>
+    </div>
+  );
+}
+
 function ReviewRow({ group, onApprove }) {
   const tx = group.sample;
   const [cat, setCat] = useState(tx.category || 'לא מסווג');
@@ -860,7 +982,7 @@ function ReviewRow({ group, onApprove }) {
         <select value={cat} onChange={(e) => setCat(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs">
           {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
         </select>
-        <button onClick={() => onApprove(tx, cat, group.ids)} className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1">
+        <button onClick={() => onApprove(tx, cat, group.ids)} className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1">
           <Check className="w-3.5 h-3.5" />
           אשר
         </button>

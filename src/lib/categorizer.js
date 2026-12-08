@@ -1,6 +1,6 @@
 export const CATEGORIES = [
-  { id: 'מזון וסופר', color: '#10b981', icon: '🛒' },
-  { id: 'דיור וחשבונות', color: '#3b82f6', icon: '🏠' },
+  { id: 'מזון וסופר', color: '#4f46e5', icon: '🛒' },
+  { id: 'דיור וחשבונות', color: '#0284c7', icon: '🏠' },
   { id: 'רכב ותחבורה', color: '#f59e0b', icon: '🚗' },
   { id: 'מסעדות ובילויים', color: '#ec4899', icon: '🍽️' },
   { id: 'בריאות וביטוח', color: '#8b5cf6', icon: '🩺' },
@@ -8,7 +8,7 @@ export const CATEGORIES = [
   { id: 'חינוך ומשפחה', color: '#f97316', icon: '👨‍👩‍👧' },
   { id: 'מנויים ותקשורת', color: '#6366f1', icon: '📱' },
   { id: 'עמלות ובנק', color: '#64748b', icon: '🏦' },
-  { id: 'משכורת והכנסות', color: '#059669', icon: '💰' },
+  { id: 'משכורת והכנסות', color: '#0ea5e9', icon: '💰' },
   { id: 'לא מסווג', color: '#94a3b8', icon: '❓' },
 ];
 
