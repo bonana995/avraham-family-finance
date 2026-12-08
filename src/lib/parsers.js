@@ -1,0 +1,121 @@
+import * as XLSX from 'xlsx';
+import * as pdfjsLib from 'pdfjs-dist';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`;
+
+export function normalizeDate(val) {
+  if (!val) return null;
+  if (val instanceof Date && !isNaN(val)) return val.toISOString().slice(0, 10);
+  const s = String(val).trim();
+  const m = s.match(/^(\d{1,2})[\/\.\-](\d{1,2})[\/\.\-](\d{2,4})$/);
+  if (m) {
+    let [, d, mo, y] = m;
+    if (y.length === 2) y = '20' + y;
+    return `${y}-${mo.padStart(2, '0')}-${d.padStart(2, '0')}`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  return null;
+}
+
+function parseNum(v) {
+  if (typeof v === 'number') return v;
+  const n = parseFloat(String(v || '').replace(/[₪,\s]/g, ''));
+  return isNaN(n) ? 0 : n;
+}
+
+export async function parseStatementFile(file) {
+  const ext = file.name.split('.').pop().toLowerCase();
+  if (ext === 'pdf') return parsePdf(file);
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, { type: 'array', cellDates: true });
+  const sheet = wb.Sheets[wb.SheetNames[0]];
+  const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+
+  let headerIdx = rows.findIndex((r) => {
+    const j = r.join(' ');
+    return j.includes('תאריך') && (j.includes('סכום') || j.includes('חובה') || j.includes('זכות') || j.includes('שם בית עסק'));
+  });
+  if (headerIdx === -1) headerIdx = 0;
+
+  const headers = rows[headerIdx].map((h) => String(h || '').trim());
+  const findCol = (keys) => headers.findIndex((h) => keys.some((k) => h.includes(k)));
+  const dateCol = findCol(['תאריך עסקה', 'תאריך']);
+  const descCol = findCol(['שם בית עסק', 'תיאור', 'פרטים']);
+  const debitCol = findCol(['חובה']);
+  const creditCol = findCol(['זכות']);
+  const chargeCol = findCol(['סכום חיוב', 'סכום החיוב', 'סכום']);
+  const noteCol = findCol(['הערות', 'פירוט', 'תשלומים']);
+
+  const out = [];
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || row.every((c) => c === '')) continue;
+    const tx_date = normalizeDate(dateCol >= 0 ? row[dateCol] : row[0]);
+    const description = String(descCol >= 0 ? row[descCol] : row[1] || '').trim();
+    if (!tx_date || !description) continue;
+
+    let amount = 0;
+    let tx_type = 'expense';
+    if (debitCol >= 0 || creditCol >= 0) {
+      const deb = parseNum(debitCol >= 0 ? row[debitCol] : 0);
+      const cred = parseNum(creditCol >= 0 ? row[creditCol] : 0);
+      if (cred > 0) { amount = cred; tx_type = 'income'; }
+      else if (deb > 0) { amount = deb; tx_type = 'expense'; }
+    } else if (chargeCol >= 0) {
+      const val = parseNum(row[chargeCol]);
+      if (val < 0) { amount = Math.abs(val); tx_type = 'income'; }
+      else { amount = val; tx_type = 'expense'; }
+    }
+    if (amount <= 0) continue;
+
+    let installment_current = null;
+    let installment_total = null;
+    const note = noteCol >= 0 ? String(row[noteCol] || '') : '';
+    const instMatch = (description + ' ' + note).match(/תשלום\s*(\d+)\s*מתוך\s*(\d+)/);
+    if (instMatch) {
+      installment_current = parseInt(instMatch[1], 10);
+      installment_total = parseInt(instMatch[2], 10);
+    }
+
+    out.push({ tx_date, description, amount, tx_type, installment_current, installment_total });
+  }
+  return out;
+}
+
+async function parsePdf(file) {
+  const buf = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+  const lines = [];
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    const content = await page.getTextContent();
+    const byY = {};
+    content.items.forEach((item) => {
+      const y = Math.round(item.transform[5] / 4) * 4;
+      if (!byY[y]) byY[y] = [];
+      byY[y].push({ x: item.transform[4], str: item.str });
+    });
+    Object.keys(byY)
+      .sort((a, b) => b - a)
+      .forEach((y) => {
+        const text = byY[y].sort((a, b) => b.x - a.x).map((i) => i.str).join(' ').trim();
+        if (text) lines.push(text);
+      });
+  }
+
+  const results = [];
+  const dateRegex = /(\d{2}[\/\.\-]\d{2}[\/\.\-]\d{2,4})/;
+  const amountRegex = /(-?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?)\s*₪?/g;
+  lines.forEach((line) => {
+    const dMatch = line.match(dateRegex);
+    const nums = [...line.matchAll(amountRegex)].map((m) => parseFloat(m[1].replace(/,/g, '')));
+    if (dMatch && nums.length > 0) {
+      const amount = Math.abs(nums[nums.length - 1]);
+      if (amount > 0 && amount < 500000) {
+        const description = line.replace(dateRegex, '').replace(/-?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?\s*₪?/g, '').trim() || 'תנועה מ-PDF';
+        results.push({ tx_date: normalizeDate(dMatch[1]), description, amount, tx_type: 'expense', installment_current: null, installment_total: null });
+      }
+    }
+  });
+  return results;
+}

@@ -1,0 +1,796 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Wallet, LayoutDashboard, UploadCloud, ListFilter, Target,
+  Plus, Search, Trash2, Sparkles, ArrowDownLeft, ArrowUpRight,
+  Scale, CreditCard, LogOut, X, Check
+} from 'lucide-react';
+import { supabase } from './lib/supabase';
+import { parseStatementFile } from './lib/parsers';
+import {
+  CATEGORIES, autoCategorize, isInternalCreditCharge, detectSourceFromFile
+} from './lib/categorizer';
+
+function formatNIS(num) {
+  const n = Number(num || 0);
+  const abs = Math.abs(n).toLocaleString('he-IL', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+  return (n < 0 ? '-' : '') + '₪' + abs;
+}
+
+export default function App() {
+  const [session, setSession] = useState(null);
+  const [householdId, setHouseholdId] = useState(null);
+  const [transactions, setTransactions] = useState([]);
+  const [rules, setRules] = useState([]);
+  const [budgets, setBudgets] = useState([]);
+  const [goals, setGoals] = useState([]);
+
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState('');
+
+  const [activeTab, setActiveTab] = useState('dashboard');
+  const [filterMonth, setFilterMonth] = useState('all');
+  const [filterAccount, setFilterAccount] = useState('all');
+  const [txSearch, setTxSearch] = useState('');
+  const [txCatFilter, setTxCatFilter] = useState('all');
+  const [showInternal, setShowInternal] = useState(false);
+
+  const [importSource, setImportSource] = useState('auto');
+  const [importOwner, setImportOwner] = useState('משותף');
+  const [pendingRows, setPendingRows] = useState([]);
+  const [toast, setToast] = useState(null);
+
+  const [showAddTx, setShowAddTx] = useState(false);
+  const [newTx, setNewTx] = useState({
+    tx_type: 'expense',
+    tx_date: new Date().toISOString().slice(0, 10),
+    description: '',
+    amount: '',
+    category: 'מזון וסופר',
+    account: 'מזרחי טפחות',
+    owner_role: 'משותף',
+  });
+
+  const [showAddGoal, setShowAddGoal] = useState(false);
+  const [newGoal, setNewGoal] = useState({ title: '', target_amount: '', current_amount: '0' });
+
+  function notify(msg, type = 'success') {
+    setToast({ msg, type });
+    setTimeout(() => setToast(null), 3500);
+  }
+
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data }) => setSession(data.session));
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
+    return () => sub.subscription.unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!session) return;
+    loadAll();
+    const ch = supabase
+      .channel('household-sync')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, loadAll)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'budgets' }, loadAll)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'savings_goals' }, loadAll)
+      .subscribe();
+    return () => supabase.removeChannel(ch);
+  }, [session]);
+
+  async function loadAll() {
+    const { data: member } = await supabase.from('household_members').select('household_id').limit(1).single();
+    if (!member) return;
+    setHouseholdId(member.household_id);
+
+    const [txRes, ruleRes, budRes, goalRes] = await Promise.all([
+      supabase.from('transactions').select('*').order('tx_date', { ascending: false }),
+      supabase.from('category_rules').select('*'),
+      supabase.from('budgets').select('*'),
+      supabase.from('savings_goals').select('*').order('created_at', { ascending: true }),
+    ]);
+    setTransactions(txRes.data || []);
+    setRules(ruleRes.data || []);
+    setBudgets(budRes.data || []);
+    setGoals(goalRes.data || []);
+  }
+
+  async function handleLogin(e) {
+    e.preventDefault();
+    setAuthError('');
+    const { error } = await supabase.auth.signInWithPassword({ email, password });
+    if (error) setAuthError('פרטי ההתחברות שגויים או שהמשתמש לא קיים');
+  }
+
+  const availableMonths = useMemo(() => {
+    const set = new Set(transactions.map((t) => (t.tx_date || '').slice(0, 7)).filter(Boolean));
+    return Array.from(set).sort().reverse();
+  }, [transactions]);
+
+  const filteredTx = useMemo(() => {
+    return transactions.filter((t) => {
+      if (!showInternal && t.is_internal) return false;
+      if (filterMonth !== 'all' && !(t.tx_date || '').startsWith(filterMonth)) return false;
+      if (filterAccount !== 'all' && t.account !== filterAccount) return false;
+      return true;
+    });
+  }, [transactions, showInternal, filterMonth, filterAccount]);
+
+  const visibleForKPI = useMemo(() => filteredTx.filter((t) => !t.is_internal), [filteredTx]);
+  const income = useMemo(() => visibleForKPI.filter((t) => t.tx_type === 'income').reduce((s, t) => s + Number(t.amount), 0), [visibleForKPI]);
+  const expense = useMemo(() => visibleForKPI.filter((t) => t.tx_type === 'expense').reduce((s, t) => s + Number(t.amount), 0), [visibleForKPI]);
+  const net = income - expense;
+  const savingsRate = income > 0 ? Math.round((net / income) * 100) : 0;
+
+  const futureInstallments = useMemo(() => {
+    return transactions
+      .filter((t) => t.installment_total && t.installment_current && t.installment_total > t.installment_current)
+      .reduce((s, t) => s + Number(t.amount) * (t.installment_total - t.installment_current), 0);
+  }, [transactions]);
+
+  const reviewItems = useMemo(() => transactions.filter((t) => t.needs_review && !t.is_internal), [transactions]);
+
+  const monthlyTrend = useMemo(() => {
+    const map = {};
+    transactions.filter((t) => !t.is_internal).forEach((t) => {
+      const m = (t.tx_date || '').slice(0, 7);
+      if (!m) return;
+      if (!map[m]) map[m] = { month: m, income: 0, expense: 0 };
+      map[m][t.tx_type] += Number(t.amount);
+    });
+    return Object.values(map).sort((a, b) => a.month.localeCompare(b.month)).slice(-6);
+  }, [transactions]);
+
+  const categoryBreakdown = useMemo(() => {
+    const sums = {};
+    visibleForKPI.filter((t) => t.tx_type === 'expense').forEach((t) => {
+      sums[t.category] = (sums[t.category] || 0) + Number(t.amount);
+    });
+    return Object.entries(sums)
+      .map(([cat, value]) => ({
+        cat,
+        value,
+        meta: CATEGORIES.find((c) => c.id === cat) || { color: '#94a3b8', icon: '📌' },
+      }))
+      .sort((a, b) => b.value - a.value);
+  }, [visibleForKPI]);
+
+  async function handleFileSelect(file) {
+    if (!file || !householdId) return;
+    try {
+      const rows = await parseStatementFile(file);
+      if (!rows.length) {
+        notify('לא נמצאו שורות תקינות בקובץ', 'error');
+        return;
+      }
+      const source = detectSourceFromFile(file.name, importSource);
+      const existingHashes = new Set(transactions.map((t) => t.external_hash));
+
+      const prepared = rows.map((r, i) => {
+        const external_hash = `${r.tx_date}|${r.description}|${r.amount.toFixed(2)}|${source}`;
+        const isDuplicate = existingHashes.has(external_hash);
+        const is_internal = isInternalCreditCharge(r.description, source);
+        const cat = autoCategorize(r.description, r.tx_type === 'income', rules);
+        return {
+          tempId: i,
+          household_id: householdId,
+          tx_date: r.tx_date,
+          description: r.description,
+          amount: r.amount,
+          tx_type: r.tx_type,
+          category: is_internal ? 'לא מסווג' : cat.category,
+          account: source,
+          owner_role: importOwner,
+          needs_review: !is_internal && cat.needsReview,
+          is_internal,
+          installment_current: r.installment_current,
+          installment_total: r.installment_total,
+          external_hash,
+          isDuplicate,
+        };
+      });
+      setPendingRows(prepared);
+    } catch (err) {
+      console.error(err);
+      notify('שגיאה בקריאת הקובץ', 'error');
+    }
+  }
+
+  async function confirmImport() {
+    const toInsert = pendingRows
+      .filter((r) => !r.isDuplicate)
+      .map(({ tempId, isDuplicate, ...row }) => row);
+    if (!toInsert.length) {
+      notify('כל השורות בקובץ כבר קיימות במערכת', 'info');
+      setPendingRows([]);
+      return;
+    }
+    const { error } = await supabase
+      .from('transactions')
+      .upsert(toInsert, { onConflict: 'household_id,external_hash', ignoreDuplicates: true });
+    if (error) {
+      notify('שגיאה בשמירה: ' + error.message, 'error');
+    } else {
+      notify(`נשמרו ${toInsert.length} תנועות חדשות בענן!`);
+      setPendingRows([]);
+      setActiveTab('dashboard');
+      loadAll();
+    }
+  }
+
+  async function updateCategory(tx, newCat) {
+    await supabase.from('transactions').update({ category: newCat, needs_review: false }).eq('id', tx.id);
+    if (householdId && tx.description) {
+      await supabase.from('category_rules').upsert(
+        { household_id: householdId, keyword: tx.description.trim(), category: newCat },
+        { onConflict: 'household_id,keyword' }
+      );
+    }
+    notify('הקטגוריה עודכנה ונשמר כלל אוטומטי להבא');
+    loadAll();
+  }
+
+  async function deleteTx(id) {
+    await supabase.from('transactions').delete().eq('id', id);
+    notify('התנועה נמחקה');
+    loadAll();
+  }
+
+  async function saveManualTx(e) {
+    e.preventDefault();
+    if (!householdId) return;
+    const amt = parseFloat(newTx.amount);
+    if (!amt || amt <= 0) return;
+    const external_hash = `manual|${newTx.tx_date}|${newTx.description}|${amt}|${Date.now()}`;
+    const { error } = await supabase.from('transactions').insert({
+      ...newTx,
+      amount: amt,
+      household_id: householdId,
+      needs_review: false,
+      is_internal: false,
+      external_hash,
+    });
+    if (error) notify('שגיאה בהוספה: ' + error.message, 'error');
+    else {
+      notify('התנועה נוספה בהצלחה');
+      setShowAddTx(false);
+      setNewTx({ ...newTx, description: '', amount: '' });
+      loadAll();
+    }
+  }
+
+  async function updateBudget(category, limit) {
+    if (!householdId) return;
+    await supabase.from('budgets').upsert(
+      { household_id: householdId, category, monthly_limit: Number(limit) || 0 },
+      { onConflict: 'household_id,category' }
+    );
+    notify('תקרת התקציב עודכנה');
+    loadAll();
+  }
+
+  async function createGoal(e) {
+    e.preventDefault();
+    if (!householdId) return;
+    await supabase.from('savings_goals').insert({
+      household_id: householdId,
+      title: newGoal.title,
+      target_amount: Number(newGoal.target_amount),
+      current_amount: Number(newGoal.current_amount) || 0,
+    });
+    setShowAddGoal(false);
+    setNewGoal({ title: '', target_amount: '', current_amount: '0' });
+    notify('יעד החיסכון נוצר');
+    loadAll();
+  }
+
+  async function depositGoal(g) {
+    await supabase.from('savings_goals').update({ current_amount: Number(g.current_amount) + 500 }).eq('id', g.id);
+    notify(`נוספו ₪500 ליעד "${g.title}"`);
+    loadAll();
+  }
+
+  if (!session) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4 bg-slate-100">
+        <form onSubmit={handleLogin} className="bg-white p-7 rounded-2xl shadow-lg max-w-sm w-full space-y-4 border border-slate-200">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+              <Wallet className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-xl font-bold text-slate-900">זוגי־פיננס</h1>
+              <p className="text-xs text-slate-500">כניסה לחשבון המשותף בענן</p>
+            </div>
+          </div>
+          {authError && <p className="text-xs text-rose-600 bg-rose-50 p-2.5 rounded-xl">{authError}</p>}
+          <input type="email" required placeholder="אימייל" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm" />
+          <input type="password" required placeholder="סיסמה" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm" />
+          <button type="submit" className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 rounded-xl font-semibold text-sm transition">כניסה למערכת</button>
+        </form>
+      </div>
+    );
+  }
+
+  const maxTrend = Math.max(1, ...monthlyTrend.flatMap((m) => [m.income, m.expense]));
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+      {/* Header */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+              <Wallet className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold leading-tight">זוגי־פיננס</h1>
+              <p className="text-[11px] text-slate-500 hidden sm:block">מזרחי טפחות · כאל · מקס</p>
+            </div>
+          </div>
+
+          <nav className="hidden md:flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+            {[
+              { id: 'dashboard', label: 'דשבורד', Icon: LayoutDashboard },
+              { id: 'import', label: 'ייבוא אקסל / PDF', Icon: UploadCloud },
+              { id: 'transactions', label: 'תנועות', Icon: ListFilter },
+              { id: 'budgets', label: 'תקציבים ויעדים', Icon: Target },
+            ].map(({ id, label, Icon }) => (
+              <button
+                key={id}
+                onClick={() => setActiveTab(id)}
+                className={`px-3.5 py-1.5 rounded-lg text-sm font-medium flex items-center gap-1.5 transition ${
+                  activeTab === id ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                {label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="flex items-center gap-2">
+            <button onClick={() => setShowAddTx(true)} className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1">
+              <Plus className="w-4 h-4" />
+              <span className="hidden sm:inline">תנועה חדשה</span>
+            </button>
+            <button onClick={() => supabase.auth.signOut()} title="התנתק" className="p-2 text-slate-400 hover:text-rose-600">
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile Nav */}
+        <div className="md:hidden border-t border-slate-100 px-2 py-1.5 flex justify-around bg-white">
+          {[
+            { id: 'dashboard', label: 'דשבורד' },
+            { id: 'import', label: 'ייבוא' },
+            { id: 'transactions', label: 'תנועות' },
+            { id: 'budgets', label: 'תקציבים' },
+          ].map(({ id, label }) => (
+            <button
+              key={id}
+              onClick={() => setActiveTab(id)}
+              className={`px-3 py-1 rounded-lg text-xs font-medium ${activeTab === id ? 'bg-slate-900 text-white' : 'text-slate-600'}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      {/* Toast */}
+      {toast && (
+        <div className={`fixed bottom-4 left-4 z-50 px-4 py-3 rounded-xl shadow-lg text-sm font-medium text-white ${
+          toast.type === 'error' ? 'bg-rose-600' : toast.type === 'info' ? 'bg-slate-800' : 'bg-emerald-600'
+        }`}>
+          {toast.msg}
+        </div>
+      )}
+
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {/* Global Filters */}
+        {(activeTab === 'dashboard' || activeTab === 'transactions') && (
+          <div className="bg-white p-3.5 rounded-2xl border border-slate-200 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <select value={filterMonth} onChange={(e) => setFilterMonth(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-sm font-medium">
+                <option value="all">כל החודשים</option>
+                {availableMonths.map((m) => <option key={m} value={m}>{m}</option>)}
+              </select>
+              <select value={filterAccount} onChange={(e) => setFilterAccount(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-sm font-medium">
+                <option value="all">כל החשבונות והכרטיסים</option>
+                <option value="מזרחי טפחות">בנק מזרחי טפחות</option>
+                <option value="כאל">כרטיס כאל</option>
+                <option value="מקס">כרטיס מקס</option>
+              </select>
+            </div>
+            <span className="text-xs text-slate-400">{visibleForKPI.length} תנועות מוצגות</span>
+          </div>
+        )}
+
+        {/* DASHBOARD */}
+        {activeTab === 'dashboard' && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+                <div className="flex justify-between mb-2">
+                  <span className="text-sm text-slate-500">הכנסות</span>
+                  <ArrowDownLeft className="w-5 h-5 text-emerald-600" />
+                </div>
+                <div className="text-2xl font-extrabold text-emerald-600">{formatNIS(income)}</div>
+              </div>
+              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+                <div className="flex justify-between mb-2">
+                  <span className="text-sm text-slate-500">הוצאות</span>
+                  <ArrowUpRight className="w-5 h-5 text-rose-600" />
+                </div>
+                <div className="text-2xl font-extrabold text-rose-600">{formatNIS(expense)}</div>
+              </div>
+              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+                <div className="flex justify-between mb-2">
+                  <span className="text-sm text-slate-500">תזרים נטו</span>
+                  <Scale className="w-5 h-5 text-blue-600" />
+                </div>
+                <div className={`text-2xl font-extrabold ${net >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{formatNIS(net)}</div>
+                <div className="text-xs text-slate-400 mt-1">שיעור חיסכון: {savingsRate}%</div>
+              </div>
+              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+                <div className="flex justify-between mb-2">
+                  <span className="text-sm text-slate-500">תשלומים עתידיים</span>
+                  <CreditCard className="w-5 h-5 text-amber-600" />
+                </div>
+                <div className="text-2xl font-extrabold">{formatNIS(futureInstallments)}</div>
+              </div>
+            </div>
+
+            {/* Copilot-Style Review Queue */}
+            {reviewItems.length > 0 && (
+              <div className="bg-white rounded-2xl border border-amber-200 shadow-sm overflow-hidden">
+                <div className="px-5 py-3 bg-amber-50 border-b border-amber-100 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-amber-600" />
+                    <span className="font-bold text-sm">לבדיקה ואישור מהיר ({reviewItems.length})</span>
+                  </div>
+                  <span className="text-xs text-slate-500">בחירת קטגוריה תישמר אוטומטית לפעם הבאה</span>
+                </div>
+                <div className="divide-y divide-slate-100">
+                  {reviewItems.slice(0, 6).map((t) => (
+                    <ReviewRow key={t.id} tx={t} onApprove={updateCategory} />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Charts */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div className="lg:col-span-2 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+                <h2 className="font-bold mb-4">הכנסות מול הוצאות לפי חודש</h2>
+                {monthlyTrend.length === 0 ? (
+                  <p className="text-sm text-slate-400 py-12 text-center">העלו קובץ כדי לראות מגמה חודשית</p>
+                ) : (
+                  <div className="h-64 flex items-end gap-4 pt-4">
+                    {monthlyTrend.map((m) => (
+                      <div key={m.month} className="flex-1 flex flex-col items-center gap-2 h-full justify-end">
+                        <div className="w-full flex items-end justify-center gap-1.5 h-48">
+                          <div className="w-5 sm:w-7 bg-emerald-500 rounded-t-md transition-all" style={{ height: `${Math.max(4, (m.income / maxTrend) * 100)}%` }} title={`הכנסות: ${formatNIS(m.income)}`} />
+                          <div className="w-5 sm:w-7 bg-rose-500 rounded-t-md transition-all" style={{ height: `${Math.max(4, (m.expense / maxTrend) * 100)}%` }} title={`הוצאות: ${formatNIS(m.expense)}`} />
+                        </div>
+                        <span className="text-xs text-slate-500 font-medium">{m.month}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+                <h2 className="font-bold mb-4">הוצאות לפי קטגוריה</h2>
+                {categoryBreakdown.length === 0 ? (
+                  <p className="text-sm text-slate-400 py-12 text-center">אין הוצאות בתקופה זו</p>
+                ) : (
+                  <div className="space-y-3">
+                    {categoryBreakdown.slice(0, 7).map((item) => {
+                      const pct = expense > 0 ? Math.round((item.value / expense) * 100) : 0;
+                      return (
+                        <div key={item.cat}>
+                          <div className="flex justify-between text-xs font-medium mb-1">
+                            <span>{item.meta.icon} {item.cat}</span>
+                            <span className="font-bold">{formatNIS(item.value)} ({pct}%)</span>
+                          </div>
+                          <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                            <div className="h-full rounded-full" style={{ width: `${pct}%`, backgroundColor: item.meta.color }} />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* IMPORT */}
+        {activeTab === 'import' && (
+          <div className="space-y-6">
+            <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+              <h2 className="text-xl font-bold">ייבוא אקסל, CSV או PDF</h2>
+              <p className="text-sm text-slate-500">מזהה אוטומטית עמודות בעברית, מנטרל כפילויות ומפריד תשלומים בכרטיס אשראי.</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">מקור הקובץ</label>
+                  <select value={importSource} onChange={(e) => setImportSource(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm">
+                    <option value="auto">זיהוי אוטומטי לפי שם הקובץ</option>
+                    <option value="מזרחי טפחות">בנק מזרחי טפחות</option>
+                    <option value="כאל">כרטיס אשראי כאל</option>
+                    <option value="מקס">כרטיס אשראי מקס</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">שיוך</label>
+                  <select value={importOwner} onChange={(e) => setImportOwner(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm">
+                    <option value="משותף">משותף</option>
+                    <option value="אני">אני</option>
+                    <option value="אשתי">אשתי</option>
+                  </select>
+                </div>
+              </div>
+              <label className="block border-2 border-dashed border-slate-300 hover:border-emerald-500 rounded-2xl p-8 text-center cursor-pointer bg-slate-50/50 transition">
+                <UploadCloud className="w-8 h-8 text-emerald-600 mx-auto mb-2" />
+                <span className="text-sm font-semibold block">לחצו לבחירת קובץ Excel, CSV או PDF</span>
+                <input type="file" accept=".xlsx,.xls,.csv,.pdf" onChange={(e) => handleFileSelect(e.target.files?.[0])} className="hidden" />
+              </label>
+            </div>
+
+            {pendingRows.length > 0 && (
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+                <div className="p-4 border-b flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-sm font-bold">
+                    תצוגה מקדימה: {pendingRows.filter((r) => !r.isDuplicate).length} שורות חדשות לשמירה
+                    ({pendingRows.filter((r) => r.isDuplicate).length} כפילויות ידולגו)
+                  </div>
+                  <div className="flex gap-2">
+                    <button onClick={() => setPendingRows([])} className="px-4 py-2 rounded-xl text-sm text-slate-600 hover:bg-slate-100">ביטול</button>
+                    <button onClick={confirmImport} className="px-4 py-2 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700">אישור ושמירה לענן</button>
+                  </div>
+                </div>
+                <div className="overflow-x-auto max-h-96">
+                  <table className="w-full text-sm text-right">
+                    <thead className="bg-slate-50 text-xs text-slate-600">
+                      <tr>
+                        <th className="p-3">סטטוס</th>
+                        <th className="p-3">תאריך</th>
+                        <th className="p-3">תיאור</th>
+                        <th className="p-3">חשבון</th>
+                        <th className="p-3">קטגוריה</th>
+                        <th className="p-3 text-left">סכום</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      {pendingRows.map((r) => (
+                        <tr key={r.tempId} className={r.isDuplicate ? 'opacity-40' : ''}>
+                          <td className="p-3 text-xs">{r.isDuplicate ? 'כפילות' : r.is_internal ? 'חיוב אשראי (מנוטרל)' : 'חדש'}</td>
+                          <td className="p-3 text-xs">{r.tx_date}</td>
+                          <td className="p-3 font-medium">{r.description}</td>
+                          <td className="p-3 text-xs">{r.account}</td>
+                          <td className="p-3 text-xs">{r.category}</td>
+                          <td className="p-3 text-left font-bold">{formatNIS(r.amount)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TRANSACTIONS */}
+        {activeTab === 'transactions' && (
+          <div className="space-y-4">
+            <div className="bg-white p-4 rounded-2xl border border-slate-200 flex flex-wrap items-center gap-3 shadow-sm">
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                <input type="text" value={txSearch} onChange={(e) => setTxSearch(e.target.value)} placeholder="חיפוש בית עסק..." className="w-full bg-slate-50 border border-slate-200 rounded-xl pr-9 pl-3 py-2 text-sm" />
+              </div>
+              <select value={txCatFilter} onChange={(e) => setTxCatFilter(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm">
+                <option value="all">כל הקטגוריות</option>
+                {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
+              </select>
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-600">
+                <input type="checkbox" checked={showInternal} onChange={(e) => setShowInternal(e.target.checked)} />
+                הצג העברות פנימיות
+              </label>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-right">
+                  <thead className="bg-slate-50 text-xs text-slate-600 border-b">
+                    <tr>
+                      <th className="p-3">תאריך</th>
+                      <th className="p-3">תיאור</th>
+                      <th className="p-3">חשבון</th>
+                      <th className="p-3">קטגוריה</th>
+                      <th className="p-3 text-left">סכום</th>
+                      <th className="p-3 text-center">מחיקה</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y">
+                    {filteredTx
+                      .filter((t) => txCatFilter === 'all' || t.category === txCatFilter)
+                      .filter((t) => !txSearch || t.description.toLowerCase().includes(txSearch.toLowerCase()))
+                      .map((t) => (
+                        <tr key={t.id} className="hover:bg-slate-50">
+                          <td className="p-3 text-xs text-slate-500 whitespace-nowrap">{t.tx_date}</td>
+                          <td className="p-3 font-medium">
+                            {t.description}
+                            {t.installment_total && <span className="mr-2 text-[11px] bg-amber-50 text-amber-700 px-1.5 py-0.5 rounded">תשלום {t.installment_current}/{t.installment_total}</span>}
+                          </td>
+                          <td className="p-3 text-xs text-slate-600">{t.account}</td>
+                          <td className="p-3">
+                            <select value={t.category} onChange={(e) => updateCategory(t, e.target.value)} className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs">
+                              {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
+                            </select>
+                          </td>
+                          <td className={`p-3 text-left font-bold ${t.tx_type === 'income' ? 'text-emerald-600' : ''}`}>
+                            {t.tx_type === 'income' ? '+' : '-'}{formatNIS(t.amount)}
+                          </td>
+                          <td className="p-3 text-center">
+                            <button onClick={() => deleteTx(t.id)} className="text-slate-400 hover:text-rose-600 p-1"><Trash2 className="w-4 h-4" /></button>
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* BUDGETS & GOALS */}
+        {activeTab === 'budgets' && (
+          <div className="space-y-6">
+            <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+              <h2 className="text-lg font-bold mb-4">תקציב חודשי לפי קטגוריה</h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {CATEGORIES.filter((c) => c.id !== 'משכורת והכנסות' && c.id !== 'לא מסווג').map((c) => {
+                  const b = budgets.find((x) => x.category === c.id);
+                  const limit = b ? Number(b.monthly_limit) : 0;
+                  const spent = visibleForKPI.filter((t) => t.tx_type === 'expense' && t.category === c.id).reduce((s, t) => s + Number(t.amount), 0);
+                  const pct = limit > 0 ? Math.min(100, Math.round((spent / limit) * 100)) : 0;
+                  const rawPct = limit > 0 ? Math.round((spent / limit) * 100) : 0;
+                  return (
+                    <div key={c.id} className="p-4 rounded-xl border border-slate-200 bg-slate-50/50">
+                      <div className="flex justify-between text-sm font-bold mb-2">
+                        <span>{c.icon} {c.id}</span>
+                        <span className={rawPct >= 100 ? 'text-rose-600' : 'text-slate-600'}>{rawPct}%</span>
+                      </div>
+                      <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden mb-2">
+                        <div className={`h-full rounded-full ${rawPct >= 100 ? 'bg-rose-500' : rawPct >= 80 ? 'bg-amber-500' : 'bg-emerald-500'}`} style={{ width: `${pct}%` }} />
+                      </div>
+                      <div className="flex justify-between items-center text-xs text-slate-600">
+                        <span>הוצאה: <strong>{formatNIS(spent)}</strong></span>
+                        <label className="flex items-center gap-1">
+                          תקרה:
+                          <input
+                            type="number"
+                            defaultValue={limit}
+                            onBlur={(e) => updateBudget(c.id, e.target.value)}
+                            className="w-20 bg-white border rounded-lg px-2 py-0.5 text-xs font-bold"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+              <div className="flex justify-between items-center mb-4">
+                <h2 className="text-lg font-bold">יעדי חיסכון משותפים</h2>
+                <button onClick={() => setShowAddGoal(true)} className="text-xs font-semibold bg-slate-900 text-white px-3 py-2 rounded-xl">+ יעד חדש</button>
+              </div>
+              {goals.length === 0 ? (
+                <p className="text-sm text-slate-400">עדיין לא הוגדרו יעדי חיסכון.</p>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {goals.map((g) => {
+                    const pct = g.target_amount > 0 ? Math.min(100, Math.round((g.current_amount / g.target_amount) * 100)) : 0;
+                    return (
+                      <div key={g.id} className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 space-y-2.5">
+                        <div className="flex justify-between font-bold">
+                          <span>{g.title}</span>
+                          <span className="text-xs bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">{pct}%</span>
+                        </div>
+                        <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
+                          <div className="h-full bg-emerald-600 rounded-full" style={{ width: `${pct}%` }} />
+                        </div>
+                        <div className="flex justify-between text-xs text-slate-600">
+                          <span>{formatNIS(g.current_amount)} מתוך {formatNIS(g.target_amount)}</span>
+                          <button onClick={() => depositGoal(g)} className="text-emerald-700 font-semibold hover:underline">+ הפקד ₪500</button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Modal: Manual Tx */}
+      {showAddTx && (
+        <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
+          <form onSubmit={saveManualTx} className="bg-white rounded-2xl max-w-md w-full p-6 space-y-3 shadow-xl">
+            <div className="flex justify-between items-center">
+              <h3 className="font-bold text-lg">הוספת תנועה</h3>
+              <button type="button" onClick={() => setShowAddTx(false)}><X className="w-5 h-5 text-slate-400" /></button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <select value={newTx.tx_type} onChange={(e) => setNewTx({ ...newTx, tx_type: e.target.value })} className="border rounded-xl px-3 py-2 text-sm">
+                <option value="expense">הוצאה</option>
+                <option value="income">הכנסה</option>
+              </select>
+              <input type="date" required value={newTx.tx_date} onChange={(e) => setNewTx({ ...newTx, tx_date: e.target.value })} className="border rounded-xl px-3 py-2 text-sm" />
+            </div>
+            <input type="text" required placeholder="תיאור / בית עסק" value={newTx.description} onChange={(e) => setNewTx({ ...newTx, description: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+            <div className="grid grid-cols-2 gap-3">
+              <input type="number" step="0.01" min="0.01" required placeholder="סכום (₪)" value={newTx.amount} onChange={(e) => setNewTx({ ...newTx, amount: e.target.value })} className="border rounded-xl px-3 py-2 text-sm" />
+              <select value={newTx.category} onChange={(e) => setNewTx({ ...newTx, category: e.target.value })} className="border rounded-xl px-3 py-2 text-sm">
+                {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
+              </select>
+            </div>
+            <select value={newTx.account} onChange={(e) => setNewTx({ ...newTx, account: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm">
+              <option value="מזרחי טפחות">מזרחי טפחות</option>
+              <option value="כאל">כאל</option>
+              <option value="מקס">מקס</option>
+            </select>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setShowAddTx(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
+              <button type="submit" className="px-5 py-2 rounded-xl text-sm font-semibold bg-emerald-600 text-white">שמור</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Goal */}
+      {showAddGoal && (
+        <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
+          <form onSubmit={createGoal} className="bg-white rounded-2xl max-w-sm w-full p-6 space-y-3 shadow-xl">
+            <h3 className="font-bold text-lg">יעד חיסכון חדש</h3>
+            <input type="text" required placeholder="שם היעד" value={newGoal.title} onChange={(e) => setNewGoal({ ...newGoal, title: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+            <input type="number" min="1" required placeholder="סכום יעד (₪)" value={newGoal.target_amount} onChange={(e) => setNewGoal({ ...newGoal, target_amount: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+            <input type="number" min="0" required placeholder="נחסך עד כה (₪)" value={newGoal.current_amount} onChange={(e) => setNewGoal({ ...newGoal, current_amount: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setShowAddGoal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
+              <button type="submit" className="px-4 py-2 rounded-xl text-sm font-semibold bg-slate-900 text-white">שמור</button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReviewRow({ tx, onApprove }) {
+  const [cat, setCat] = useState(tx.category || 'לא מסווג');
+  return (
+    <div className="px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <div className="font-semibold text-sm">{tx.description}</div>
+        <div className="text-xs text-slate-500">{tx.tx_date} · {tx.account}</div>
+      </div>
+      <div className="flex items-center gap-2">
+        <span className="font-bold text-sm">{formatNIS(tx.amount)}</span>
+        <select value={cat} onChange={(e) => setCat(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs">
+          {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
+        </select>
+        <button onClick={() => onApprove(tx, cat)} className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1">
+          <Check className="w-3.5 h-3.5" />
+          אשר
+        </button>
+      </div>
+    </div>
+  );
+}
