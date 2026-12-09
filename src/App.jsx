@@ -2,7 +2,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Wallet, LayoutDashboard, UploadCloud, ListFilter, Target,
   Plus, Search, Trash2, Sparkles, ArrowDownLeft, ArrowUpRight,
-  Scale, CreditCard, LogOut, X, Check, Download, Eraser, TrendingUp, Store, Eye, EyeOff, Share2
+  Scale, CreditCard, LogOut, X, Check, Download, Eraser,
+  TrendingUp, Store, Eye, EyeOff, Share2, Landmark, ChevronDown, ChevronUp
 } from 'lucide-react';
 import { supabase } from './lib/supabase';
 import { parseStatementFile } from './lib/parsers';
@@ -11,6 +12,8 @@ import {
 } from './lib/categorizer';
 
 const FIXED_CATEGORIES = new Set(['דיור וחשבונות', 'הלוואות ומימון', 'בריאות וביטוח', 'חינוך ומשפחה', 'מנויים ותקשורת']);
+const KEY_BANK_BALANCE = '__BANK_BALANCE__';
+const KEY_OVERDRAFT_LIMIT = '__OVERDRAFT_LIMIT__';
 
 function formatNIS(num) {
   const n = Number(num || 0);
@@ -36,11 +39,16 @@ export default function App() {
   const [txSearch, setTxSearch] = useState('');
   const [txCatFilter, setTxCatFilter] = useState('all');
   const [showInternal, setShowInternal] = useState(false);
+  const [showReviewPanel, setShowReviewPanel] = useState(false);
 
   const [importSource, setImportSource] = useState('auto');
   const [importOwner, setImportOwner] = useState('משותף');
   const [pendingRows, setPendingRows] = useState([]);
+  const [pendingLatestBalance, setPendingLatestBalance] = useState(null);
   const [toast, setToast] = useState(null);
+
+  const [showBankModal, setShowBankModal] = useState(false);
+  const [bankForm, setBankForm] = useState({ balance: '0', overdraft: '6000' });
 
   const [showAddTx, setShowAddTx] = useState(false);
   const [newTx, setNewTx] = useState({
@@ -110,6 +118,18 @@ export default function App() {
     if (error) setAuthError('פרטי ההתחברות שגויים או שהמשתמש לא קיים');
   }
 
+  // Bank balance & overdraft limit stored cleanly in budgets table
+  const bankStatus = useMemo(() => {
+    const balRow = budgets.find((b) => b.category === KEY_BANK_BALANCE);
+    const ovRow = budgets.find((b) => b.category === KEY_OVERDRAFT_LIMIT);
+    const balance = balRow ? Number(balRow.monthly_limit) : 0;
+    const overdraft = ovRow ? Number(ovRow.monthly_limit) : 6000;
+    const headroom = balance + overdraft; // How much money is left before hitting -overdraft
+    const usedOverdraft = balance < 0 ? Math.abs(balance) : 0;
+    const usedPct = overdraft > 0 ? Math.min(100, Math.round((usedOverdraft / overdraft) * 100)) : 0;
+    return { balance, overdraft, headroom, usedPct, hasBalanceSet: Boolean(balRow) };
+  }, [budgets]);
+
   const availableMonths = useMemo(() => {
     const set = new Set(transactions.map((t) => (t.tx_date || '').slice(0, 7)).filter(Boolean));
     return Array.from(set).sort().reverse();
@@ -132,6 +152,50 @@ export default function App() {
   const net = income - expense;
   const savingsRate = income > 0 ? Math.round((net / income) * 100) : 0;
 
+  // Accurate time-aware future installments + recurring credit card charges (ללא תפיסת מסגרת)
+  const creditCommitments = useMemo(() => {
+    const refStr = filterMonth !== 'all' ? filterMonth : new Date().toISOString().slice(0, 7);
+    const [refY, refM] = refStr.split('-').map(Number);
+
+    let futureInstallmentsTotal = 0;
+    let activeInstallmentsCount = 0;
+    transactions.forEach((t) => {
+      if (!t.installment_total || !t.installment_current || !t.tx_date) return;
+      const [ty, tm] = t.tx_date.slice(0, 7).split('-').map(Number);
+      const elapsed = (refY - ty) * 12 + (refM - tm);
+      if (elapsed < 0) return; // Transaction is after the selected reference month
+      const effectiveCurrent = t.installment_current + elapsed;
+      const remaining = Math.max(0, t.installment_total - effectiveCurrent);
+      if (remaining > 0) {
+        futureInstallmentsTotal += Number(t.amount) * remaining;
+        activeInstallmentsCount += 1;
+      }
+    });
+
+    // Detect recurring credit card charges (appear in 2+ distinct months on כאל / מקס without installments)
+    const cardTx = transactions.filter(
+      (t) => !t.is_internal && t.tx_type === 'expense' && (t.account === 'כאל' || t.account === 'מקס') && !t.installment_total
+    );
+    const merchMonths = {};
+    cardTx.forEach((t) => {
+      const key = (t.description || '').trim();
+      const m = (t.tx_date || '').slice(0, 7);
+      if (!key || !m) return;
+      if (!merchMonths[key]) merchMonths[key] = { months: new Set(), lastAmount: Number(t.amount), lastDate: t.tx_date };
+      merchMonths[key].months.add(m);
+      if (t.tx_date > merchMonths[key].lastDate) {
+        merchMonths[key].lastAmount = Number(t.amount);
+        merchMonths[key].lastDate = t.tx_date;
+      }
+    });
+    const recurringList = Object.entries(merchMonths)
+      .filter(([, v]) => v.months.size >= 2)
+      .map(([name, v]) => ({ name, amount: v.lastAmount }));
+    const recurringMonthlyTotal = recurringList.reduce((s, r) => s + r.amount, 0);
+
+    return { futureInstallmentsTotal, activeInstallmentsCount, recurringMonthlyTotal, recurringCount: recurringList.length };
+  }, [transactions, filterMonth]);
+
   const monthlyAverages = useMemo(() => {
     const activeMonths = availableMonths.length || 1;
     const allVis = transactions.filter((t) => !t.is_internal);
@@ -147,13 +211,6 @@ export default function App() {
     });
   }, [transactions]);
 
-  const futureInstallments = useMemo(() => {
-    return transactions
-      .filter((t) => t.installment_total && t.installment_current && t.installment_total > t.installment_current)
-      .reduce((s, t) => s + Number(t.amount) * (t.installment_total - t.installment_current), 0);
-  }, [transactions]);
-
-  // Smart Insights & Top Merchants
   const insights = useMemo(() => {
     const idx = availableMonths.indexOf(filterMonth);
     const prevMonth = idx >= 0 && idx + 1 < availableMonths.length ? availableMonths[idx + 1] : null;
@@ -163,17 +220,13 @@ export default function App() {
     if (prevMonth) {
       const prevTx = transactions.filter((t) => !t.is_internal && t.tx_type === 'expense' && (t.tx_date || '').startsWith(prevMonth));
       prevExpense = prevTx.reduce((s, t) => s + Number(t.amount), 0);
-
       const curByCat = {};
       const prevByCat = {};
       visibleForKPI.filter((t) => t.tx_type === 'expense').forEach((t) => { curByCat[t.category] = (curByCat[t.category] || 0) + Number(t.amount); });
       prevTx.forEach((t) => { prevByCat[t.category] = (prevByCat[t.category] || 0) + Number(t.amount); });
-
       Object.keys(curByCat).forEach((cat) => {
         const diff = curByCat[cat] - (prevByCat[cat] || 0);
-        if (!biggestJump || diff > biggestJump.diff) {
-          biggestJump = { cat, diff };
-        }
+        if (!biggestJump || diff > biggestJump.diff) biggestJump = { cat, diff };
       });
     }
 
@@ -186,7 +239,6 @@ export default function App() {
       merchMap[name].count += 1;
     });
     const topMerchants = Object.values(merchMap).sort((a, b) => b.total - a.total).slice(0, 3);
-
     const diffPct = prevExpense > 0 ? Math.round(((expense - prevExpense) / prevExpense) * 100) : null;
     return { prevMonth, prevExpense, diffPct, biggestJump, topMerchants };
   }, [availableMonths, filterMonth, transactions, visibleForKPI, expense]);
@@ -232,7 +284,7 @@ export default function App() {
   async function handleFileSelect(file) {
     if (!file || !householdId) return;
     try {
-      const { rows, detectedSource } = await parseStatementFile(file);
+      const { rows, detectedSource, latestBalance } = await parseStatementFile(file);
       if (!rows.length) {
         notify('לא נמצאו שורות תקינות בקובץ', 'error');
         return;
@@ -266,6 +318,7 @@ export default function App() {
         };
       });
       setPendingRows(prepared);
+      setPendingLatestBalance(source === 'מזרחי טפחות' ? latestBalance : null);
     } catch (err) {
       console.error(err);
       notify('שגיאה בקריאת הקובץ', 'error');
@@ -276,9 +329,19 @@ export default function App() {
     const toInsert = pendingRows
       .filter((r) => !r.isDuplicate)
       .map(({ tempId, isDuplicate, ...row }) => row);
+
+    if (pendingLatestBalance !== null && householdId) {
+      await supabase.from('budgets').upsert(
+        { household_id: householdId, category: KEY_BANK_BALANCE, monthly_limit: pendingLatestBalance },
+        { onConflict: 'household_id,category' }
+      );
+    }
+
     if (!toInsert.length) {
-      notify('כל השורות בקובץ כבר קיימות במערכת', 'info');
+      notify('כל השורות בקובץ כבר קיימות במערכת (היתרה עודכנה)', 'info');
       setPendingRows([]);
+      setPendingLatestBalance(null);
+      loadAll();
       return;
     }
     const { error } = await supabase
@@ -289,9 +352,28 @@ export default function App() {
     } else {
       notify(`נשמרו ${toInsert.length} תנועות חדשות בענן!`);
       setPendingRows([]);
+      setPendingLatestBalance(null);
       setActiveTab('dashboard');
       loadAll();
     }
+  }
+
+  async function saveBankStatus(e) {
+    e.preventDefault();
+    if (!householdId) return;
+    await Promise.all([
+      supabase.from('budgets').upsert(
+        { household_id: householdId, category: KEY_BANK_BALANCE, monthly_limit: Number(bankForm.balance) || 0 },
+        { onConflict: 'household_id,category' }
+      ),
+      supabase.from('budgets').upsert(
+        { household_id: householdId, category: KEY_OVERDRAFT_LIMIT, monthly_limit: Math.abs(Number(bankForm.overdraft) || 0) },
+        { onConflict: 'household_id,category' }
+      ),
+    ]);
+    setShowBankModal(false);
+    notify('יתרת הבנק והמסגרת עודכנו!');
+    loadAll();
   }
 
   async function updateCategory(tx, newCat, ids = null) {
@@ -317,7 +399,7 @@ export default function App() {
   async function copyWhatsAppSummary() {
     const top3 = categoryBreakdown.slice(0, 3).map((c, i) => `${i + 1}. ${c.cat}: ${formatNIS(c.value)}`).join('\n');
     const title = filterMonth === 'all' ? 'כל התקופה' : filterMonth;
-    const text = `סיכום כספים (${title}):\nהכנסות: ${formatNIS(income)}\nהוצאות: ${formatNIS(expense)}\nנטו: ${formatNIS(net)}\n\nקטגוריות מובילות:\n${top3 || 'אין נתונים'}`;
+    const text = `סיכום כספים (${title}):\nיתרה בבנק: ${formatNIS(bankStatus.balance)}\nהכנסות: ${formatNIS(income)}\nהוצאות: ${formatNIS(expense)}\nתזרים נטו: ${formatNIS(net)}\n\nקטגוריות מובילות:\n${top3 || 'אין נתונים'}`;
     try {
       await navigator.clipboard.writeText(text);
       notify('הסיכום הועתק — מוכן להדבקה בוואטסאפ!');
@@ -454,7 +536,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-sm">
               <Wallet className="w-5 h-5" />
@@ -522,30 +604,31 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-5">
+        {/* Clean Unclipped Filter Bar */}
         {(activeTab === 'dashboard' || activeTab === 'transactions') && (
-          <div className="bg-white p-3.5 rounded-2xl border border-slate-200 flex flex-wrap items-center justify-between gap-3 shadow-sm">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <select value={filterMonth} onChange={(e) => setFilterMonth(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-sm font-medium">
+          <div className="bg-white p-3.5 rounded-2xl border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              <select value={filterMonth} onChange={(e) => setFilterMonth(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium">
                 <option value="all">כל החודשים</option>
                 {availableMonths.map((m) => <option key={m} value={m}>{m}</option>)}
               </select>
-              <select value={filterAccount} onChange={(e) => setFilterAccount(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-sm font-medium">
-                <option value="all">כל החשבונות והכרטיסים</option>
-                <option value="מזרחי טפחות">בנק מזרחי טפחות</option>
-                <option value="כאל">כרטיס כאל</option>
-                <option value="מקס">כרטיס מקס</option>
+              <select value={filterAccount} onChange={(e) => setFilterAccount(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium">
+                <option value="all">כל החשבונות</option>
+                <option value="מזרחי טפחות">מזרחי טפחות</option>
+                <option value="כאל">כאל</option>
+                <option value="מקס">מקס</option>
               </select>
             </div>
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2">
+              <div className="hidden sm:flex flex-wrap items-center gap-2 text-[11px]">
                 {accountSyncStatus.map((s) => (
                   <span key={s.account} className={`px-2 py-1 rounded-lg border ${s.lastDate ? 'bg-slate-50 border-slate-200 text-slate-600' : 'bg-amber-50 border-amber-200 text-amber-700'}`}>
                     <strong>{s.account}:</strong> {s.lastDate || 'טרם עלה'}
                   </span>
                 ))}
               </div>
-              <button onClick={copyWhatsAppSummary} className="text-xs font-medium bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-1.5 rounded-xl flex items-center gap-1">
+              <button onClick={copyWhatsAppSummary} className="text-xs font-medium bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-2 rounded-xl flex items-center gap-1">
                 <Share2 className="w-3.5 h-3.5" />
                 העתק סיכום
               </button>
@@ -554,15 +637,89 @@ export default function App() {
         )}
 
         {activeTab === 'dashboard' && (
-          <div className="space-y-6">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="space-y-5">
+            {/* Bank Account & Overdraft Card (Visible prominently on both Mobile & Desktop) */}
+            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-slate-900 text-white flex items-center justify-center">
+                    <Landmark className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h2 className="font-bold text-sm text-slate-900">מצב חשבון בבנק (מזרחי טפחות)</h2>
+                    <p className="text-xs text-slate-500">מסגרת מינוס מוגדרת: {formatNIS(-bankStatus.overdraft)}</p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => {
+                    setBankForm({ balance: String(bankStatus.balance), overdraft: String(bankStatus.overdraft) });
+                    setShowBankModal(true);
+                  }}
+                  className="text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 px-3 py-1.5 rounded-xl"
+                >
+                  עדכן יתרה / מסגרת
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
+                <div>
+                  <div className="text-xs text-slate-500">יתרה נוכחית</div>
+                  <div className={`text-2xl font-extrabold ${bankStatus.balance >= 0 ? 'text-sky-600' : 'text-rose-600'}`}>
+                    {formatNIS(bankStatus.balance)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-slate-500">מרווח פנוי עד קצה המסגרת</div>
+                  <div className={`text-lg font-bold ${bankStatus.headroom > 1500 ? 'text-indigo-600' : 'text-rose-600'}`}>
+                    {formatNIS(bankStatus.headroom)}
+                  </div>
+                </div>
+                <div>
+                  <div className="flex justify-between text-xs text-slate-500 mb-1">
+                    <span>ניצול מסגרת המינוס</span>
+                    <span className="font-bold">{bankStatus.usedPct}%</span>
+                  </div>
+                  <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                    <div
+                      className={`h-full rounded-full ${bankStatus.usedPct >= 80 ? 'bg-rose-500' : bankStatus.usedPct >= 50 ? 'bg-amber-500' : 'bg-indigo-600'}`}
+                      style={{ width: `${bankStatus.usedPct}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* MOBILE-FIRST COMPACT SUMMARY (Shown on Phone, Clean 3-column strip) */}
+            <div className="md:hidden bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+              <div className="grid grid-cols-3 gap-2 text-center divide-x divide-x-reverse divide-slate-100">
+                <div>
+                  <div className="text-[11px] text-slate-500">הכנסות</div>
+                  <div className="text-base font-extrabold text-sky-600">{formatNIS(income)}</div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-slate-500">הוצאות</div>
+                  <div className="text-base font-extrabold text-rose-600">{formatNIS(expense)}</div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-slate-500">תזרים נטו</div>
+                  <div className={`text-base font-extrabold ${net >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>{formatNIS(net)}</div>
+                </div>
+              </div>
+              <div className="pt-2 border-t border-slate-100 flex justify-between text-xs text-slate-600">
+                <span>תשלומים עתידיים פתוחים: <strong>{formatNIS(creditCommitments.futureInstallmentsTotal)}</strong></span>
+                <span>קבועים באשראי: <strong>{formatNIS(creditCommitments.recurringMonthlyTotal)}</strong></span>
+              </div>
+            </div>
+
+            {/* DESKTOP KPI GRID (Hidden on Phone for uncluttered mobile view) */}
+            <div className="hidden md:grid grid-cols-4 gap-4">
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between mb-2">
                   <span className="text-sm text-slate-500">הכנסות</span>
                   <ArrowDownLeft className="w-5 h-5 text-sky-600" />
                 </div>
                 <div className="text-2xl font-extrabold text-sky-600">{formatNIS(income)}</div>
-                <div className="text-[11px] text-slate-400 mt-1">ממוצע חודשי ({monthlyAverages.count} חודשים): {formatNIS(monthlyAverages.avgIncome)}</div>
+                <div className="text-[11px] text-slate-400 mt-1">ממוצע חודשי: {formatNIS(monthlyAverages.avgIncome)}</div>
               </div>
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between mb-2">
@@ -571,7 +728,6 @@ export default function App() {
                 </div>
                 <div className="text-2xl font-extrabold text-rose-600">{formatNIS(expense)}</div>
                 <div className="text-[11px] text-slate-400 mt-1">קבועות: {formatNIS(fixedExpense)} · משתנות: {formatNIS(variableExpense)}</div>
-                <div className="text-[11px] text-slate-400">ממוצע חודשי: {formatNIS(monthlyAverages.avgExpense)}</div>
               </div>
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between mb-2">
@@ -583,122 +739,133 @@ export default function App() {
               </div>
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between mb-2">
-                  <span className="text-sm text-slate-500">תשלומים עתידיים</span>
+                  <span className="text-sm text-slate-500">התחייבויות באשראי</span>
                   <CreditCard className="w-5 h-5 text-amber-600" />
                 </div>
-                <div className="text-2xl font-extrabold">{formatNIS(futureInstallments)}</div>
+                <div className="text-2xl font-extrabold">{formatNIS(creditCommitments.futureInstallmentsTotal)}</div>
+                <div className="text-[11px] text-slate-400 mt-1">
+                  יתרת תשלומים ({creditCommitments.activeInstallmentsCount}) · קבועים ללא מסגרת: {formatNIS(creditCommitments.recurringMonthlyTotal)}/חודש
+                </div>
               </div>
             </div>
 
-            {/* Smart Insights & Top 3 Merchants */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <div className="bg-gradient-to-br from-indigo-600 to-slate-900 text-white p-5 rounded-2xl shadow-sm flex flex-col justify-between gap-3">
-                <div className="flex items-center gap-2 text-indigo-200 text-xs font-semibold">
-                  <TrendingUp className="w-4 h-4" />
-                  <span>תובנות חודשיות אוטומטיות</span>
-                </div>
-                <div className="space-y-1.5 text-sm">
-                  {insights.prevMonth && insights.diffPct !== null ? (
-                    <p>
-                      הוצאות החודש {insights.diffPct > 0 ? `גבוהות ב-${insights.diffPct}%` : `נמוכות ב-${Math.abs(insights.diffPct)}%`} לעומת {insights.prevMonth} ({formatNIS(insights.prevExpense)}).
-                    </p>
-                  ) : (
-                    <p>העלו לפחות שני חודשים כדי לקבל השוואת מגמה מול חודש קודם.</p>
-                  )}
-                  {insights.biggestJump && insights.biggestJump.diff > 0 && (
-                    <p className="text-indigo-100 text-xs">
-                      הקפיצה הבולטת החודש: <strong>{insights.biggestJump.cat}</strong> (+{formatNIS(insights.biggestJump.diff)}).
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-                <div className="flex items-center gap-2 text-slate-500 text-xs font-semibold mb-3">
-                  <Store className="w-4 h-4 text-indigo-600" />
-                  <span>3 בתי העסק המובילים בתקופה זו</span>
-                </div>
-                {insights.topMerchants.length === 0 ? (
-                  <p className="text-xs text-slate-400">אין מספיק נתונים עדיין</p>
-                ) : (
-                  <div className="space-y-2">
-                    {insights.topMerchants.map((m, idx) => (
-                      <div key={m.name} className="flex items-center justify-between text-sm">
-                        <span className="truncate font-medium text-slate-800">{idx + 1}. {m.name} <span className="text-xs text-slate-400">({m.count})</span></span>
-                        <span className="font-bold text-slate-900">{formatNIS(m.total)}</span>
-                      </div>
+            {/* Collapsible Review Banner (Keeps Home calm until clicked!) */}
+            {reviewGroups.length > 0 && (
+              <div className="bg-white rounded-2xl border border-indigo-200 shadow-sm overflow-hidden">
+                <button
+                  onClick={() => setShowReviewPanel(!showReviewPanel)}
+                  className="w-full px-5 py-3 bg-indigo-50/70 flex items-center justify-between text-right"
+                >
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-indigo-600" />
+                    <span className="font-bold text-sm">יש {reviewGroups.length} עסקים שממתינים לסיווג</span>
+                  </div>
+                  <span className="text-xs text-indigo-700 font-semibold flex items-center gap-1">
+                    {showReviewPanel ? 'הסתר' : 'פתח לסידור'}
+                    {showReviewPanel ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                  </span>
+                </button>
+                {showReviewPanel && (
+                  <div className="divide-y divide-slate-100">
+                    {reviewGroups.slice(0, 6).map((g) => (
+                      <ReviewRow key={g.key} group={g} onApprove={updateCategory} />
                     ))}
                   </div>
                 )}
-              </div>
-            </div>
-
-            {reviewGroups.length > 0 && (
-              <div className="bg-white rounded-2xl border border-indigo-200 shadow-sm overflow-hidden">
-                <div className="px-5 py-3 bg-indigo-50/70 border-b border-indigo-100 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-indigo-600" />
-                    <span className="font-bold text-sm">לבדיקה ואישור מהיר ({reviewGroups.length} עסקים)</span>
-                  </div>
-                  <span className="text-xs text-slate-500">אישור אחד מסווג את כל המופעים וזוכר לפעם הבאה</span>
-                </div>
-                <div className="divide-y divide-slate-100">
-                  {reviewGroups.slice(0, 6).map((g) => (
-                    <ReviewRow key={g.key} group={g} onApprove={updateCategory} />
-                  ))}
-                </div>
               </div>
             )}
 
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              <div className="lg:col-span-2 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-                <div className="flex items-center justify-between mb-4">
-                  <h2 className="font-bold">הכנסות מול הוצאות לפי חודש</h2>
-                  <div className="flex items-center gap-3 text-xs">
-                    <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-sky-500 inline-block" /> הכנסות</span>
-                    <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-rose-500 inline-block" /> הוצאות</span>
-                  </div>
-                </div>
-                {monthlyTrend.length === 0 ? (
-                  <p className="text-sm text-slate-400 py-12 text-center">העלו קובץ כדי לראות מגמה חודשית</p>
-                ) : (
-                  <div className="h-64 flex items-end gap-4 pt-4">
-                    {monthlyTrend.map((m) => (
-                      <div key={m.month} className="flex-1 flex flex-col items-center gap-2 h-full justify-end">
-                        <div className="w-full flex items-end justify-center gap-1.5 h-48">
-                          <div className="w-5 sm:w-7 bg-sky-500 rounded-t-md transition-all" style={{ height: `${Math.max(4, (m.income / maxTrend) * 100)}%` }} title={`הכנסות: ${formatNIS(m.income)}`} />
-                          <div className="w-5 sm:w-7 bg-rose-500 rounded-t-md transition-all" style={{ height: `${Math.max(4, (m.expense / maxTrend) * 100)}%` }} title={`הוצאות: ${formatNIS(m.expense)}`} />
-                        </div>
-                        <span className="text-xs text-slate-500 font-medium">{m.month}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
+            {/* Category Breakdown (Clean on both Mobile & Desktop) */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-                <h2 className="font-bold mb-4">הוצאות לפי קטגוריה</h2>
+                <h2 className="font-bold mb-4">לאן הלך הכסף החודש</h2>
                 {categoryBreakdown.length === 0 ? (
-                  <p className="text-sm text-slate-400 py-12 text-center">אין הוצאות בתקופה זו</p>
+                  <p className="text-sm text-slate-400 py-8 text-center">אין הוצאות בתקופה זו</p>
                 ) : (
                   <div className="space-y-4">
-                    <DonutChart items={categoryBreakdown} total={expense} />
+                    <div className="hidden md:block">
+                      <DonutChart items={categoryBreakdown} total={expense} />
+                    </div>
                     <div className="space-y-2.5">
                       {categoryBreakdown.slice(0, 6).map((item) => {
                         const pct = expense > 0 ? Math.round((item.value / expense) * 100) : 0;
                         return (
-                          <div key={item.cat} className="flex items-center justify-between text-xs">
-                            <span className="flex items-center gap-1.5 font-medium">
-                              <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: item.meta.color }} />
-                              {item.meta.icon} {item.cat}
-                            </span>
-                            <span className="font-bold">{formatNIS(item.value)} ({pct}%)</span>
+                          <div key={item.cat}>
+                            <div className="flex justify-between text-xs font-medium mb-1">
+                              <span>{item.meta.icon} {item.cat}</span>
+                              <span className="font-bold">{formatNIS(item.value)} ({pct}%)</span>
+                            </div>
+                            <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                              <div className="h-full rounded-full" style={{ width: `${pct}%`, backgroundColor: item.meta.color }} />
+                            </div>
                           </div>
                         );
                       })}
                     </div>
                   </div>
                 )}
+              </div>
+
+              <div className="lg:col-span-2 space-y-5">
+                <div className="hidden md:block bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+                  <div className="flex items-center justify-between mb-4">
+                    <h2 className="font-bold">הכנסות מול הוצאות לפי חודש</h2>
+                    <div className="flex items-center gap-3 text-xs">
+                      <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-sky-500 inline-block" /> הכנסות</span>
+                      <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-rose-500 inline-block" /> הוצאות</span>
+                    </div>
+                  </div>
+                  {monthlyTrend.length === 0 ? (
+                    <p className="text-sm text-slate-400 py-12 text-center">העלו קובץ כדי לראות מגמה חודשית</p>
+                  ) : (
+                    <div className="h-56 flex items-end gap-4 pt-4">
+                      {monthlyTrend.map((m) => (
+                        <div key={m.month} className="flex-1 flex flex-col items-center gap-2 h-full justify-end">
+                          <div className="w-full flex items-end justify-center gap-1.5 h-44">
+                            <div className="w-6 bg-sky-500 rounded-t-md" style={{ height: `${Math.max(4, (m.income / maxTrend) * 100)}%` }} />
+                            <div className="w-6 bg-rose-500 rounded-t-md" style={{ height: `${Math.max(4, (m.expense / maxTrend) * 100)}%` }} />
+                          </div>
+                          <span className="text-xs text-slate-500 font-medium">{m.month}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Insights + Top 3 Merchants */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="bg-gradient-to-br from-indigo-600 to-slate-900 text-white p-5 rounded-2xl shadow-sm space-y-2">
+                    <div className="flex items-center gap-2 text-indigo-200 text-xs font-semibold">
+                      <TrendingUp className="w-4 h-4" />
+                      <span>תובנה חודשית</span>
+                    </div>
+                    <div className="text-sm">
+                      {insights.prevMonth && insights.diffPct !== null ? (
+                        <p>הוצאות החודש {insights.diffPct > 0 ? `גבוהות ב-${insights.diffPct}%` : `נמוכות ב-${Math.abs(insights.diffPct)}%`} לעומת {insights.prevMonth}.</p>
+                      ) : (
+                        <p>מציג נתונים לתקופה שנבחרה.</p>
+                      )}
+                      {insights.biggestJump && insights.biggestJump.diff > 0 && (
+                        <p className="text-indigo-100 text-xs mt-1">עלייה בולטת: <strong>{insights.biggestJump.cat}</strong> (+{formatNIS(insights.biggestJump.diff)}).</p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+                    <div className="flex items-center gap-2 text-slate-500 text-xs font-semibold mb-2.5">
+                      <Store className="w-4 h-4 text-indigo-600" />
+                      <span>3 ההוצאות הגדולות החודש</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {insights.topMerchants.map((m, idx) => (
+                        <div key={m.name} className="flex items-center justify-between text-xs sm:text-sm">
+                          <span className="truncate font-medium">{idx + 1}. {m.name}</span>
+                          <span className="font-bold">{formatNIS(m.total)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -708,7 +875,7 @@ export default function App() {
           <div className="space-y-6">
             <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
               <h2 className="text-xl font-bold">ייבוא אקסל, CSV או PDF</h2>
-              <p className="text-sm text-slate-500">מזהה אוטומטית עמודות בעברית (כולל קובצי HTML-XLS של בנקים), מנטרל כפילויות ומפריד תשלומים בכרטיס אשראי.</p>
+              <p className="text-sm text-slate-500">מזהה אוטומטית עמודות בעברית, מעדכן יתרת בנק (אם קיימת עמודת יתרה), מנטרל כפילויות וחיובי אשראי בעו"ש.</p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">מקור הקובץ</label>
@@ -739,8 +906,8 @@ export default function App() {
               <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
                 <div className="p-4 border-b flex flex-wrap items-center justify-between gap-3">
                   <div className="text-sm font-bold">
-                    תצוגה מקדימה: {pendingRows.filter((r) => !r.isDuplicate).length} שורות חדשות לשמירה
-                    ({pendingRows.filter((r) => r.isDuplicate).length} כפילויות ידולגו)
+                    תצוגה מקדימה: {pendingRows.filter((r) => !r.isDuplicate).length} שורות חדשות
+                    {pendingLatestBalance !== null && ` · יתרת בנק שזוהתה: ${formatNIS(pendingLatestBalance)}`}
                   </div>
                   <div className="flex gap-2">
                     <button onClick={() => setPendingRows([])} className="px-4 py-2 rounded-xl text-sm text-slate-600 hover:bg-slate-100">ביטול</button>
@@ -930,6 +1097,27 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* Modal: Bank Balance & Overdraft */}
+      {showBankModal && (
+        <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
+          <form onSubmit={saveBankStatus} className="bg-white rounded-2xl max-w-sm w-full p-6 space-y-4 shadow-xl">
+            <h3 className="font-bold text-lg">מצב חשבון ומסגרת בבנק</h3>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">יתרה נוכחית בעו״ש (למינוס רשמו עם סימן מינוס, למשל 2400-)</label>
+              <input type="number" step="0.01" required value={bankForm.balance} onChange={(e) => setBankForm({ ...bankForm, balance: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">מסגרת אשראי בבנק (בשקלים, למשל 6000)</label>
+              <input type="number" min="0" required value={bankForm.overdraft} onChange={(e) => setBankForm({ ...bankForm, overdraft: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setShowBankModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
+              <button type="submit" className="px-5 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white">שמור</button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {showAddTx && (
         <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
