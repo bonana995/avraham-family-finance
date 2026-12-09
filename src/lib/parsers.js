@@ -72,6 +72,7 @@ export async function parseStatementFile(file) {
   const creditCol = findCol(['זכות']);
   const chargeCol = findCol(['סכום חיוב', 'סכום החיוב', 'סכום']);
   const noteCol = findCol(['הערות', 'פירוט', 'תשלומים']);
+  const balanceCol = findCol(['יתרה']);
 
   const out = [];
   for (let i = headerIdx + 1; i < rows.length; i++) {
@@ -104,9 +105,12 @@ export async function parseStatementFile(file) {
       installment_total = parseInt(instMatch[2], 10);
     }
 
-    out.push({ tx_date, description, amount, tx_type, installment_current, installment_total });
+    const balance = balanceCol >= 0 && row[balanceCol] !== '' ? parseNum(row[balanceCol]) : null;
+    out.push({ tx_date, description, amount, tx_type, installment_current, installment_total, balance });
   }
-  return { rows: out, detectedSource };
+  const withBal = out.filter((r) => r.balance !== null).sort((a, b) => b.tx_date.localeCompare(a.tx_date));
+  const latestBalance = withBal.length > 0 ? withBal[0].balance : null;
+  return { rows: out, detectedSource, latestBalance };
 }
 
 async function parsePdf(file) {
