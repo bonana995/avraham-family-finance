@@ -40,6 +40,8 @@ export default function App() {
   const [txCatFilter, setTxCatFilter] = useState('all');
   const [showInternal, setShowInternal] = useState(false);
   const [showReviewPanel, setShowReviewPanel] = useState(false);
+  const [showCommitmentsDetail, setShowCommitmentsDetail] = useState(false);
+  const [showForecastDetail, setShowForecastDetail] = useState(false);
 
   const [importSource, setImportSource] = useState('auto');
   const [importOwner, setImportOwner] = useState('משותף');
@@ -152,27 +154,51 @@ export default function App() {
   const net = income - expense;
   const savingsRate = income > 0 ? Math.round((net / income) * 100) : 0;
 
-  // Accurate time-aware future installments + recurring credit card charges (ללא תפיסת מסגרת)
+  // Detect which active accounts are missing in the currently selected month
+  const missingAccountsInMonth = useMemo(() => {
+    if (filterMonth === 'all' || filterAccount !== 'all') return [];
+    const activeAccounts = ['מזרחי טפחות', 'כאל', 'מקס'].filter((acc) =>
+      transactions.some((t) => t.account === acc)
+    );
+    return activeAccounts.filter(
+      (acc) => !transactions.some((t) => t.account === acc && (t.tx_date || '').startsWith(filterMonth))
+    );
+  }, [transactions, filterMonth, filterAccount]);
+
+  // Accurate time-aware future installments + true recurring credit card charges (ללא תפיסת מסגרת)
   const creditCommitments = useMemo(() => {
     const refStr = filterMonth !== 'all' ? filterMonth : new Date().toISOString().slice(0, 7);
     const [refY, refM] = refStr.split('-').map(Number);
 
     let futureInstallmentsTotal = 0;
-    let activeInstallmentsCount = 0;
+    const installmentsList = [];
     transactions.forEach((t) => {
       if (!t.installment_total || !t.installment_current || !t.tx_date) return;
       const [ty, tm] = t.tx_date.slice(0, 7).split('-').map(Number);
       const elapsed = (refY - ty) * 12 + (refM - tm);
-      if (elapsed < 0) return; // Transaction is after the selected reference month
+      if (elapsed < 0) return;
       const effectiveCurrent = t.installment_current + elapsed;
       const remaining = Math.max(0, t.installment_total - effectiveCurrent);
       if (remaining > 0) {
-        futureInstallmentsTotal += Number(t.amount) * remaining;
-        activeInstallmentsCount += 1;
+        const amt = Number(t.amount);
+        const remTotal = amt * remaining;
+        futureInstallmentsTotal += remTotal;
+        installmentsList.push({
+          id: t.id,
+          description: t.description,
+          account: t.account,
+          monthlyAmount: amt,
+          remainingCount: remaining,
+          totalCount: t.installment_total,
+          remainingTotal: remTotal,
+        });
       }
     });
 
-    // Detect recurring credit card charges (appear in 2+ distinct months on כאל / מקס without installments)
+    // True recurring credit card charges (subscriptions / standing orders, NOT supermarkets or restaurants)
+    const VARIABLE_CATS = new Set([
+      'מזון וסופר', 'מסעדות וקפה', 'קניות וביגוד', 'רכב ותחבורה', 'מזומן וכספומט', 'פנאי ובילויים', 'אחר'
+    ]);
     const cardTx = transactions.filter(
       (t) => !t.is_internal && t.tx_type === 'expense' && (t.account === 'כאל' || t.account === 'מקס') && !t.installment_total
     );
@@ -180,21 +206,155 @@ export default function App() {
     cardTx.forEach((t) => {
       const key = (t.description || '').trim();
       const m = (t.tx_date || '').slice(0, 7);
-      if (!key || !m) return;
-      if (!merchMonths[key]) merchMonths[key] = { months: new Set(), lastAmount: Number(t.amount), lastDate: t.tx_date };
-      merchMonths[key].months.add(m);
-      if (t.tx_date > merchMonths[key].lastDate) {
-        merchMonths[key].lastAmount = Number(t.amount);
-        merchMonths[key].lastDate = t.tx_date;
+      const amt = Number(t.amount);
+      if (!key || !m || amt <= 0) return;
+      if (!merchMonths[key]) {
+        merchMonths[key] = {
+          months: new Set(),
+          minAmount: amt,
+          maxAmount: amt,
+          lastAmount: amt,
+          lastDate: t.tx_date,
+          category: t.category,
+          account: t.account,
+        };
+      }
+      const entry = merchMonths[key];
+      entry.months.add(m);
+      entry.minAmount = Math.min(entry.minAmount, amt);
+      entry.maxAmount = Math.max(entry.maxAmount, amt);
+      if (t.tx_date > entry.lastDate) {
+        entry.lastAmount = amt;
+        entry.lastDate = t.tx_date;
+        entry.category = t.category;
       }
     });
+
     const recurringList = Object.entries(merchMonths)
-      .filter(([, v]) => v.months.size >= 2)
-      .map(([name, v]) => ({ name, amount: v.lastAmount }));
+      .filter(([, v]) => {
+        if (v.months.size < 2) return false;
+        const isExactOrFixedAmt = v.maxAmount <= v.minAmount * 1.05;
+        if (VARIABLE_CATS.has(v.category)) return isExactOrFixedAmt;
+        return FIXED_CATEGORIES.has(v.category) ? v.maxAmount <= v.minAmount * 1.5 : isExactOrFixedAmt;
+      })
+      .map(([name, v]) => ({
+        name,
+        amount: v.lastAmount,
+        category: v.category,
+        account: v.account,
+        monthsCount: v.months.size,
+      }))
+      .sort((a, b) => b.amount - a.amount);
+
     const recurringMonthlyTotal = recurringList.reduce((s, r) => s + r.amount, 0);
 
-    return { futureInstallmentsTotal, activeInstallmentsCount, recurringMonthlyTotal, recurringCount: recurringList.length };
+    return {
+      futureInstallmentsTotal,
+      activeInstallmentsCount: installmentsList.length,
+      installmentsList,
+      recurringMonthlyTotal,
+      recurringCount: recurringList.length,
+      recurringList,
+    };
   }, [transactions, filterMonth]);
+
+  // Estimate expected monthly expenses for the selected month based on actuals + upcoming known commitments
+  const monthlyForecast = useMemo(() => {
+    if (filterMonth === 'all' || filterAccount !== 'all') {
+      return { hasUpcoming: false, upcomingTotal: 0, projectedExpense: expense, projectedNet: net, upcomingItems: [] };
+    }
+
+    const existingDescsInMonth = new Set(
+      transactions
+        .filter((t) => !t.is_internal && (t.tx_date || '').startsWith(filterMonth))
+        .map((t) => (t.description || '').trim())
+    );
+
+    const prevMonths = availableMonths.filter((m) => m < filterMonth).slice(0, 3);
+    const upcomingItems = [];
+
+    // A. Recurring / fixed bank expenses (loans, car/leasing, municipal, education, insurance) not yet debited this month
+    if (prevMonths.length > 0) {
+      const bankMap = {};
+      transactions
+        .filter(
+          (t) =>
+            !t.is_internal &&
+            t.tx_type === 'expense' &&
+            t.account === 'מזרחי טפחות' &&
+            prevMonths.includes((t.tx_date || '').slice(0, 7))
+        )
+        .forEach((t) => {
+          const key = (t.description || '').trim();
+          const m = (t.tx_date || '').slice(0, 7);
+          const amt = Number(t.amount);
+          if (!key || amt <= 0) return;
+          if (!bankMap[key]) {
+            bankMap[key] = { months: new Set(), lastAmount: amt, lastDate: t.tx_date, category: t.category };
+          }
+          bankMap[key].months.add(m);
+          if (t.tx_date > bankMap[key].lastDate) {
+            bankMap[key].lastAmount = amt;
+            bankMap[key].lastDate = t.tx_date;
+            bankMap[key].category = t.category;
+          }
+        });
+
+      Object.entries(bankMap).forEach(([name, info]) => {
+        if (existingDescsInMonth.has(name)) return;
+        const isCarOrFixed =
+          FIXED_CATEGORIES.has(info.category) ||
+          info.category === 'רכב ותחבורה' && (name.includes('ליסינג') || name.includes('רכב') || name.includes('מימון'));
+        if (info.months.size >= 2 || (isCarOrFixed && info.months.has(prevMonths[0]))) {
+          // Avoid counting variable fuel/parking from bank if any
+          if (info.category === 'רכב ותחבורה' && !name.includes('ליסינג') && !name.includes('רכב') && !name.includes('מימון') && info.months.size < 2) return;
+          upcomingItems.push({
+            name,
+            amount: info.lastAmount,
+            source: 'בנק (צפוי החודש)',
+            category: info.category,
+          });
+        }
+      });
+    }
+
+    // B. Active credit card installments whose monthly payment hasn't appeared in this month yet
+    creditCommitments.installmentsList.forEach((inst) => {
+      const key = (inst.description || '').trim();
+      if (existingDescsInMonth.has(key)) return;
+      upcomingItems.push({
+        name: `${key} (תשלום חודשי)`,
+        amount: inst.monthlyAmount,
+        source: inst.account,
+        category: 'תשלומים באשראי',
+      });
+    });
+
+    // C. Recurring credit card charges (קבועים ללא מסגרת) not yet in this month
+    creditCommitments.recurringList.forEach((rec) => {
+      const key = (rec.name || '').trim();
+      if (existingDescsInMonth.has(key)) return;
+      upcomingItems.push({
+        name: key,
+        amount: rec.amount,
+        source: rec.account,
+        category: rec.category,
+      });
+    });
+
+    upcomingItems.sort((a, b) => b.amount - a.amount);
+    const upcomingTotal = upcomingItems.reduce((s, x) => s + x.amount, 0);
+    const projectedExpense = expense + upcomingTotal;
+    const projectedNet = income - projectedExpense;
+
+    return {
+      hasUpcoming: upcomingTotal > 0,
+      upcomingTotal,
+      projectedExpense,
+      projectedNet,
+      upcomingItems,
+    };
+  }, [transactions, filterMonth, filterAccount, availableMonths, creditCommitments, expense, income, net]);
 
   const monthlyAverages = useMemo(() => {
     const activeMonths = availableMonths.length || 1;
@@ -638,6 +798,21 @@ export default function App() {
 
         {activeTab === 'dashboard' && (
           <div className="space-y-5">
+            {missingAccountsInMonth.length > 0 && (
+              <div className="bg-amber-50 border border-amber-200 text-amber-900 px-4 py-3 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs sm:text-sm">
+                <div>
+                  <strong>שימו לב — חודש חלקי ({filterMonth}):</strong> עדיין לא הועלו תנועות מ־<strong>{missingAccountsInMonth.join(' ו־')}</strong>, ולכן ההוצאות והתזרים נטו מציגים רק את מה שכבר ירד מהבנק.
+                </div>
+                {availableMonths[1] && (
+                  <button
+                    onClick={() => setFilterMonth(availableMonths[1])}
+                    className="shrink-0 bg-amber-100 hover:bg-amber-200 text-amber-900 font-semibold px-3 py-1.5 rounded-xl text-xs transition"
+                  >
+                    עבור לחודש מלא ({availableMonths[1]})
+                  </button>
+                )}
+              </div>
+            )}
             {/* Bank Account & Overdraft Card (Visible prominently on both Mobile & Desktop) */}
             <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
@@ -705,6 +880,19 @@ export default function App() {
                   <div className={`text-base font-extrabold ${net >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>{formatNIS(net)}</div>
                 </div>
               </div>
+              {monthlyForecast.hasUpcoming && (
+                <div
+                  onClick={() => setShowForecastDetail((v) => !v)}
+                  className="pt-2 border-t border-slate-100 flex justify-between items-center text-xs bg-indigo-50/70 -mx-1 px-2.5 py-2 rounded-xl cursor-pointer"
+                >
+                  <span className="text-indigo-900">
+                    צפי הוצאות החודש: <strong>~{formatNIS(monthlyForecast.projectedExpense)}</strong>
+                  </span>
+                  <span className={`font-bold ${monthlyForecast.projectedNet >= 0 ? 'text-indigo-700' : 'text-rose-600'}`}>
+                    נטו צפוי: {formatNIS(monthlyForecast.projectedNet)}
+                  </span>
+                </div>
+              )}
               <div className="pt-2 border-t border-slate-100 flex justify-between text-xs text-slate-600">
                 <span>תשלומים עתידיים פתוחים: <strong>{formatNIS(creditCommitments.futureInstallmentsTotal)}</strong></span>
                 <span>קבועים באשראי: <strong>{formatNIS(creditCommitments.recurringMonthlyTotal)}</strong></span>
@@ -721,13 +909,23 @@ export default function App() {
                 <div className="text-2xl font-extrabold text-sky-600">{formatNIS(income)}</div>
                 <div className="text-[11px] text-slate-400 mt-1">ממוצע חודשי: {formatNIS(monthlyAverages.avgIncome)}</div>
               </div>
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+              <div
+                onClick={() => monthlyForecast.hasUpcoming && setShowForecastDetail((v) => !v)}
+                className={`bg-white p-5 rounded-2xl border border-slate-200 shadow-sm ${monthlyForecast.hasUpcoming ? 'cursor-pointer hover:border-indigo-300 transition' : ''}`}
+              >
                 <div className="flex justify-between mb-2">
                   <span className="text-sm text-slate-500">הוצאות</span>
                   <ArrowUpRight className="w-5 h-5 text-rose-600" />
                 </div>
                 <div className="text-2xl font-extrabold text-rose-600">{formatNIS(expense)}</div>
-                <div className="text-[11px] text-slate-400 mt-1">קבועות: {formatNIS(fixedExpense)} · משתנות: {formatNIS(variableExpense)}</div>
+                {monthlyForecast.hasUpcoming ? (
+                  <div className="text-[11px] text-indigo-700 font-semibold mt-1 flex items-center justify-between">
+                    <span>צפי החודש (כולל קבועות ותש׳): ~{formatNIS(monthlyForecast.projectedExpense)}</span>
+                    <span className="underline">{showForecastDetail ? 'הסתר' : 'פירוט'}</span>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400 mt-1">קבועות: {formatNIS(fixedExpense)} · משתנות: {formatNIS(variableExpense)}</div>
+                )}
               </div>
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between mb-2">
@@ -735,19 +933,100 @@ export default function App() {
                   <Scale className="w-5 h-5 text-indigo-600" />
                 </div>
                 <div className={`text-2xl font-extrabold ${net >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>{formatNIS(net)}</div>
-                <div className="text-xs text-slate-400 mt-1">שיעור חיסכון: {savingsRate}%</div>
+                <div className="text-[11px] text-slate-500 mt-1">
+                  {monthlyForecast.hasUpcoming ? (
+                    <span>צפי נטו אחרי התחייבויות: <strong className={monthlyForecast.projectedNet >= 0 ? 'text-indigo-600' : 'text-rose-600'}>{formatNIS(monthlyForecast.projectedNet)}</strong></span>
+                  ) : (
+                    <span>שיעור חיסכון: {savingsRate}%</span>
+                  )}
+                </div>
               </div>
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+              <div
+                onClick={() => setShowCommitmentsDetail((v) => !v)}
+                className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm cursor-pointer hover:border-indigo-300 transition"
+                title="לחץ לפירוט התשלומים והחיובים הקבועים"
+              >
                 <div className="flex justify-between mb-2">
                   <span className="text-sm text-slate-500">התחייבויות באשראי</span>
                   <CreditCard className="w-5 h-5 text-amber-600" />
                 </div>
                 <div className="text-2xl font-extrabold">{formatNIS(creditCommitments.futureInstallmentsTotal)}</div>
-                <div className="text-[11px] text-slate-400 mt-1">
-                  יתרת תשלומים ({creditCommitments.activeInstallmentsCount}) · קבועים ללא מסגרת: {formatNIS(creditCommitments.recurringMonthlyTotal)}/חודש
+                <div className="text-[11px] text-slate-400 mt-1 flex items-center justify-between gap-1">
+                  <span>
+                    יתרת תשלומים ({creditCommitments.activeInstallmentsCount}) · קבועים: {formatNIS(creditCommitments.recurringMonthlyTotal)}/חודש
+                  </span>
+                  <span className="text-indigo-600 font-semibold shrink-0">{showCommitmentsDetail ? 'הסתר' : 'פירוט'}</span>
                 </div>
               </div>
             </div>
+
+            {showForecastDetail && monthlyForecast.hasUpcoming && (
+              <div className="bg-white p-5 rounded-2xl border border-indigo-200 shadow-sm space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="font-bold text-sm text-slate-900">צפי הוצאות שטרם ירדו החודש ({filterMonth})</h3>
+                    <p className="text-xs text-slate-500">בפועל עד כה ({formatNIS(expense)}) + צפי התחייבויות שזוהו מחודשים קודמים ({formatNIS(monthlyForecast.upcomingTotal)}) = ~{formatNIS(monthlyForecast.projectedExpense)}</p>
+                  </div>
+                  <button onClick={() => setShowForecastDetail(false)} className="text-xs text-slate-500 hover:text-slate-800">סגור</button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-60 overflow-y-auto">
+                  {monthlyForecast.upcomingItems.map((item, idx) => (
+                    <div key={idx} className="flex justify-between items-center text-xs bg-slate-50 px-3 py-2 rounded-xl border border-slate-100">
+                      <div className="truncate max-w-[68%]">
+                        <div className="font-medium text-slate-800 truncate">{item.name}</div>
+                        <div className="text-[10px] text-slate-400">{item.source} · {item.category}</div>
+                      </div>
+                      <span className="font-bold text-rose-600 shrink-0">{formatNIS(item.amount)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {showCommitmentsDetail && (
+              <div className="bg-white p-5 rounded-2xl border border-indigo-200 shadow-sm space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-bold text-sm text-slate-900">פירוט התחייבויות באשראי (תשלומים פתוחים + קבועים ללא מסגרת)</h3>
+                  <button onClick={() => setShowCommitmentsDetail(false)} className="text-xs text-slate-500 hover:text-slate-800">סגור</button>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-600 mb-2">
+                      תשלומים עתידיים פתוחים ({creditCommitments.activeInstallmentsCount}) — סה״כ {formatNIS(creditCommitments.futureInstallmentsTotal)}
+                    </div>
+                    {creditCommitments.installmentsList.length === 0 ? (
+                      <p className="text-xs text-slate-400">אין תשלומים עתידיים פתוחים</p>
+                    ) : (
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                        {creditCommitments.installmentsList.map((item) => (
+                          <div key={item.id} className="flex justify-between items-center text-xs bg-slate-50 px-3 py-2 rounded-xl">
+                            <span className="truncate max-w-[60%] font-medium">{item.description} ({item.remainingCount} תש׳ נותרו)</span>
+                            <span className="font-bold text-slate-800">{formatNIS(item.remainingTotal)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <div>
+                    <div className="text-xs font-semibold text-slate-600 mb-2">
+                      קבועים ללא מסגרת ({creditCommitments.recurringCount}) — {formatNIS(creditCommitments.recurringMonthlyTotal)}/חודש
+                    </div>
+                    {creditCommitments.recurringList.length === 0 ? (
+                      <p className="text-xs text-slate-400">לא זוהו מנויים או הו״ק קבועות באשראי</p>
+                    ) : (
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                        {creditCommitments.recurringList.map((item, idx) => (
+                          <div key={idx} className="flex justify-between items-center text-xs bg-slate-50 px-3 py-2 rounded-xl">
+                            <span className="truncate max-w-[65%] font-medium">{item.name} · <span className="text-slate-400">{item.category}</span></span>
+                            <span className="font-bold text-slate-800">{formatNIS(item.amount)}/חודש</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Collapsible Review Banner (Keeps Home calm until clicked!) */}
             {reviewGroups.length > 0 && (
