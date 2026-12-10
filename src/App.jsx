@@ -14,6 +14,8 @@ import {
 const FIXED_CATEGORIES = new Set(['דיור וחשבונות', 'הלוואות ומימון', 'בריאות וביטוח', 'חינוך ומשפחה', 'מנויים ותקשורת']);
 const KEY_BANK_BALANCE = '__BANK_BALANCE__';
 const KEY_OVERDRAFT_LIMIT = '__OVERDRAFT_LIMIT__';
+const KEY_IGNORE_PREFIX = '__IGNORE_COMMITMENT__:';
+const ONE_TIME_OR_CASH_RE = /(כספומט|כספ\.|בנק-קט|בנקט|משיכת מזומן|העברה באינטרנט|העברה בנקאית|^העברה\b|ביט|פייבוקס|paybox)/i;
 
 function formatNIS(num) {
   const n = Number(num || 0);
@@ -132,6 +134,26 @@ export default function App() {
     return { balance, overdraft, headroom, usedPct, hasBalanceSet: Boolean(balRow) };
   }, [budgets]);
 
+  const ignoredCommitments = useMemo(() => {
+    return new Set(
+      budgets
+        .filter((b) => b.category && b.category.startsWith(KEY_IGNORE_PREFIX) && Number(b.monthly_limit) === 1)
+        .map((b) => b.category.slice(KEY_IGNORE_PREFIX.length))
+    );
+  }, [budgets]);
+
+  async function toggleIgnoreCommitment(desc) {
+    if (!householdId || !desc) return;
+    const key = KEY_IGNORE_PREFIX + desc.trim();
+    const isIgnored = ignoredCommitments.has(desc.trim());
+    await supabase.from('budgets').upsert(
+      { household_id: householdId, category: key, monthly_limit: isIgnored ? 0 : 1 },
+      { onConflict: 'household_id,category' }
+    );
+    notify(isIgnored ? 'הוחזר לחישוב הצפי' : 'הוסר מהצפי וההתחייבויות');
+    loadAll();
+  }
+
   const availableMonths = useMemo(() => {
     const set = new Set(transactions.map((t) => (t.tx_date || '').slice(0, 7)).filter(Boolean));
     return Array.from(set).sort().reverse();
@@ -174,6 +196,9 @@ export default function App() {
     const installmentsList = [];
     transactions.forEach((t) => {
       if (!t.installment_total || !t.installment_current || !t.tx_date) return;
+      const descTrim = (t.description || '').trim();
+      if (ignoredCommitments.has(descTrim)) return;
+      if (/^(מקס|כאל|כא"ל|ויזה|ישראכרט|פריסת חיוב)$/i.test(descTrim)) return;
       const [ty, tm] = t.tx_date.slice(0, 7).split('-').map(Number);
       const elapsed = (refY - ty) * 12 + (refM - tm);
       if (elapsed < 0) return;
@@ -231,7 +256,9 @@ export default function App() {
     });
 
     const recurringList = Object.entries(merchMonths)
-      .filter(([, v]) => {
+      .filter(([name, v]) => {
+        if (ignoredCommitments.has(name.trim())) return false;
+        if (ONE_TIME_OR_CASH_RE.test(name)) return false;
         if (v.months.size < 2) return false;
         const isExactOrFixedAmt = v.maxAmount <= v.minAmount * 1.05;
         if (VARIABLE_CATS.has(v.category)) return isExactOrFixedAmt;
@@ -256,7 +283,7 @@ export default function App() {
       recurringCount: recurringList.length,
       recurringList,
     };
-  }, [transactions, filterMonth]);
+  }, [transactions, filterMonth, ignoredCommitments]);
 
   // Estimate expected monthly expenses for the selected month based on actuals + upcoming known commitments
   const monthlyForecast = useMemo(() => {
@@ -302,14 +329,16 @@ export default function App() {
 
       Object.entries(bankMap).forEach(([name, info]) => {
         if (existingDescsInMonth.has(name)) return;
-        const isCarOrFixed =
-          FIXED_CATEGORIES.has(info.category) ||
-          info.category === 'רכב ותחבורה' && (name.includes('ליסינג') || name.includes('רכב') || name.includes('מימון'));
-        if (info.months.size >= 2 || (isCarOrFixed && info.months.has(prevMonths[0]))) {
-          // Avoid counting variable fuel/parking from bank if any
-          if (info.category === 'רכב ותחבורה' && !name.includes('ליסינג') && !name.includes('רכב') && !name.includes('מימון') && info.months.size < 2) return;
+        if (ignoredCommitments.has(name)) return;
+        if (ONE_TIME_OR_CASH_RE.test(name)) return;
+        const isCarOrLoan =
+          name.includes('ליסינג') || name.includes('הלוואה') || name.includes('פרעון') || name.includes('פירעון') || name.includes('משכנתא') || name.includes('מימון');
+        const isFixedBank = FIXED_CATEGORIES.has(info.category) || isCarOrLoan;
+        if (!isFixedBank) return;
+        if (info.months.size >= 2 || info.months.has(prevMonths[0])) {
           upcomingItems.push({
             name,
+            rawName: name,
             amount: info.lastAmount,
             source: 'בנק (צפוי החודש)',
             category: info.category,
@@ -324,6 +353,7 @@ export default function App() {
       if (existingDescsInMonth.has(key)) return;
       upcomingItems.push({
         name: `${key} (תשלום חודשי)`,
+        rawName: key,
         amount: inst.monthlyAmount,
         source: inst.account,
         category: 'תשלומים באשראי',
@@ -336,6 +366,7 @@ export default function App() {
       if (existingDescsInMonth.has(key)) return;
       upcomingItems.push({
         name: key,
+        rawName: key,
         amount: rec.amount,
         source: rec.account,
         category: rec.category,
@@ -354,7 +385,7 @@ export default function App() {
       projectedNet,
       upcomingItems,
     };
-  }, [transactions, filterMonth, filterAccount, availableMonths, creditCommitments, expense, income, net]);
+  }, [transactions, filterMonth, filterAccount, availableMonths, creditCommitments, expense, income, net, ignoredCommitments]);
 
   const monthlyAverages = useMemo(() => {
     const activeMonths = availableMonths.length || 1;
@@ -971,12 +1002,19 @@ export default function App() {
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-60 overflow-y-auto">
                   {monthlyForecast.upcomingItems.map((item, idx) => (
-                    <div key={idx} className="flex justify-between items-center text-xs bg-slate-50 px-3 py-2 rounded-xl border border-slate-100">
-                      <div className="truncate max-w-[68%]">
+                    <div key={idx} className="flex justify-between items-center gap-2 text-xs bg-slate-50 px-3 py-2 rounded-xl border border-slate-100">
+                      <div className="truncate flex-1">
                         <div className="font-medium text-slate-800 truncate">{item.name}</div>
                         <div className="text-[10px] text-slate-400">{item.source} · {item.category}</div>
                       </div>
                       <span className="font-bold text-rose-600 shrink-0">{formatNIS(item.amount)}</span>
+                      <button
+                        onClick={() => toggleIgnoreCommitment(item.rawName || item.name)}
+                        title="הסר מהצפי (חד-פעמי / לא רלוונטי)"
+                        className="text-slate-400 hover:text-rose-600 p-1 shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -999,9 +1037,16 @@ export default function App() {
                     ) : (
                       <div className="space-y-1.5 max-h-48 overflow-y-auto">
                         {creditCommitments.installmentsList.map((item) => (
-                          <div key={item.id} className="flex justify-between items-center text-xs bg-slate-50 px-3 py-2 rounded-xl">
-                            <span className="truncate max-w-[60%] font-medium">{item.description} ({item.remainingCount} תש׳ נותרו)</span>
-                            <span className="font-bold text-slate-800">{formatNIS(item.remainingTotal)}</span>
+                          <div key={item.id} className="flex justify-between items-center gap-2 text-xs bg-slate-50 px-3 py-2 rounded-xl">
+                            <span className="truncate flex-1 font-medium">{item.description} ({item.remainingCount} תש׳ נותרו)</span>
+                            <span className="font-bold text-slate-800 shrink-0">{formatNIS(item.remainingTotal)}</span>
+                            <button
+                              onClick={() => toggleIgnoreCommitment(item.description)}
+                              title="הסר מהתחייבויות"
+                              className="text-slate-400 hover:text-rose-600 p-1 shrink-0"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         ))}
                       </div>
