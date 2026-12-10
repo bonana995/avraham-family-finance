@@ -151,3 +151,107 @@ async function parsePdf(file) {
   });
   return { rows: results, detectedSource };
 }
+
+
+export async function parseLoanScheduleFile(file) {
+  const ext = file.name.split('.').pop().toLowerCase();
+  const today = new Date().toISOString().slice(0, 10);
+  let scheduleRows = [];
+
+  if (ext === 'pdf') {
+    const buf = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+    const lines = [];
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const page = await pdf.getPage(p);
+      const content = await page.getTextContent();
+      const byY = {};
+      content.items.forEach((item) => {
+        const y = Math.round(item.transform[5] / 4) * 4;
+        if (!byY[y]) byY[y] = [];
+        byY[y].push({ x: item.transform[4], str: item.str });
+      });
+      Object.keys(byY)
+        .sort((a, b) => b - a)
+        .forEach((y) => {
+          const text = byY[y].sort((a, b) => b.x - a.x).map((i) => i.str).join(' ').trim();
+          if (text) lines.push(text);
+        });
+    }
+    const dateRegex = /(\d{1,2}[\/\.\-]\d{1,2}[\/\.\-]\d{2,4})/;
+    const numRegex = /(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?)/g;
+    lines.forEach((line) => {
+      const dm = line.match(dateRegex);
+      if (!dm) return;
+      const d = normalizeDate(dm[1]);
+      if (!d) return;
+      const afterDate = line.replace(dm[1], ' ');
+      const nums = [...afterDate.matchAll(numRegex)]
+        .map((m) => parseFloat(m[1].replace(/,/g, '')))
+        .filter((n) => !isNaN(n));
+      if (nums.length >= 2) {
+        const remainingPrincipal = nums[nums.length - 1];
+        const monthly = nums[nums.length - 2];
+        scheduleRows.push({ date: d, monthly, remainingPrincipal });
+      }
+    });
+  } else {
+    const buf = await file.arrayBuffer();
+    const headText = new TextDecoder('utf-8', { fatal: false }).decode(buf.slice(0, 600)).toLowerCase();
+    let rows = [];
+    if (headText.includes('<html') || headText.includes('<table')) {
+      const htmlStr = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+      const doc = new DOMParser().parseFromString(htmlStr, 'text/html');
+      rows = Array.from(doc.querySelectorAll('tr')).map((tr) =>
+        Array.from(tr.querySelectorAll('th, td')).map((td) => td.textContent.trim())
+      );
+    } else {
+      const wb = XLSX.read(buf, { type: 'array', cellDates: true });
+      const sheet = wb.Sheets[wb.SheetNames[0]];
+      rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+    }
+
+    let headerIdx = rows.findIndex((r) => {
+      const j = r.join(' ');
+      return j.includes('תאריך') && (j.includes('קרן') || j.includes('החזר') || j.includes('יתרה') || j.includes('יתרת'));
+    });
+    if (headerIdx === -1) headerIdx = 0;
+
+    const headers = (rows[headerIdx] || []).map((h) => String(h || '').trim());
+    const findCol = (keys) => headers.findIndex((h) => keys.some((k) => h.includes(k)));
+    const dateCol = findCol(['תאריך חיוב', 'תאריך']);
+    const monthlyCol = findCol(['סך החזר', 'החזר חודשי', 'סכום החזר', 'סה"כ החזר', 'סכום']);
+    const remCol = findCol(['יתרת הקרן', 'יתרת קרן', 'יתרה']);
+
+    for (let i = headerIdx + 1; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row || row.every((c) => c === '')) continue;
+      const d = normalizeDate(dateCol >= 0 ? row[dateCol] : row[0]);
+      if (!d) continue;
+      const monthly = monthlyCol >= 0 ? parseNum(row[monthlyCol]) : 0;
+      const remainingPrincipal = remCol >= 0 ? parseNum(row[remCol]) : 0;
+      if (monthly > 0 || remainingPrincipal > 0) {
+        scheduleRows.push({ date: d, monthly, remainingPrincipal });
+      }
+    }
+  }
+
+  if (scheduleRows.length === 0) return null;
+  scheduleRows.sort((a, b) => a.date.localeCompare(b.date));
+
+  const pastOrToday = scheduleRows.filter((r) => r.date <= today);
+  const future = scheduleRows.filter((r) => r.date > today);
+  const currentRow = pastOrToday.length > 0 ? pastOrToday[pastOrToday.length - 1] : scheduleRows[0];
+  const lastRow = scheduleRows[scheduleRows.length - 1];
+  const dayOfMonth = parseInt((currentRow.date || '').slice(8, 10), 10) || 10;
+
+  return {
+    name: file.name.replace(/\.[^.]+$/, ''),
+    monthly: currentRow.monthly || (future[0] ? future[0].monthly : 0),
+    remainingPrincipal: currentRow.remainingPrincipal,
+    totalPayments: scheduleRows.length,
+    remainingPayments: future.length,
+    endDate: lastRow.date,
+    dayOfMonth,
+  };
+}

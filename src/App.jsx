@@ -6,7 +6,7 @@ import {
   TrendingUp, Store, Eye, EyeOff, Share2, Landmark, ChevronDown, ChevronUp
 } from 'lucide-react';
 import { supabase } from './lib/supabase';
-import { parseStatementFile } from './lib/parsers';
+import { parseStatementFile, parseLoanScheduleFile } from './lib/parsers';
 import {
   CATEGORIES, autoCategorize, isInternalCreditCharge, detectSourceFromFile
 } from './lib/categorizer';
@@ -1724,7 +1724,38 @@ export default function App() {
       {showLoanModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <form onSubmit={saveLoan} className="bg-white rounded-2xl max-w-md w-full p-6 space-y-3 shadow-xl">
-            <h3 className="font-bold text-lg">{loanForm.id ? 'עריכת הלוואה' : 'הוספת הלוואה פעילה'}</h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-bold text-lg">{loanForm.id ? 'עריכת הלוואה' : 'הוספת הלוואה פעילה'}</h3>
+              <label className="cursor-pointer text-xs font-semibold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-1.5 rounded-xl flex items-center gap-1">
+                <UploadCloud className="w-3.5 h-3.5" />
+                העלה לוח סילוקין
+                <input
+                  type="file"
+                  accept=".xlsx,.xls,.csv,.pdf"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    if (!f) return;
+                    const parsed = await parseLoanScheduleFile(f);
+                    if (!parsed) {
+                      notify('לא הצלחתי לקרוא את לוח הסילוקין מהקובץ — אפשר להזין ידנית', 'error');
+                      return;
+                    }
+                    setLoanForm((prev) => ({
+                      ...prev,
+                      name: prev.name || parsed.name,
+                      monthly: String(parsed.monthly || ''),
+                      remainingPrincipal: String(parsed.remainingPrincipal || ''),
+                      totalPayments: String(parsed.totalPayments || ''),
+                      remainingPayments: String(parsed.remainingPayments || ''),
+                      endDate: parsed.endDate || '',
+                      dayOfMonth: String(parsed.dayOfMonth || 10),
+                    }));
+                    notify(`נקראו ${parsed.totalPayments} תשלומים מהקובץ!`);
+                  }}
+                />
+              </label>
+            </div>
             <div>
               <label className="block text-xs font-semibold text-slate-600 mb-1">שם ההלוואה (למשל: הלוואה בנקאית / רכב)</label>
               <input type="text" required value={loanForm.name} onChange={(e) => setLoanForm({ ...loanForm, name: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
