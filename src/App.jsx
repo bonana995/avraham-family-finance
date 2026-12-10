@@ -15,6 +15,19 @@ const FIXED_CATEGORIES = new Set(['דיור וחשבונות', 'הלוואות �
 const KEY_BANK_BALANCE = '__BANK_BALANCE__';
 const KEY_OVERDRAFT_LIMIT = '__OVERDRAFT_LIMIT__';
 const KEY_IGNORE_PREFIX = '__IGNORE_COMMITMENT__:';
+const KEY_LOAN_PREFIX = '__LOAN__:';
+const DEFAULT_BANK_LOAN = {
+  id: 'loan_bank_20k',
+  name: 'הלוואה בנקאית (₪20,000)',
+  monthly: 661.23,
+  remainingPrincipal: 13059.68,
+  totalPayments: 36,
+  paidAsOfBase: 14,
+  baseMonth: '2026-12',
+  endDate: '2028-10-10',
+  dayOfMonth: 10,
+  isDefault: true,
+};
 const ONE_TIME_OR_CASH_RE = /(כספומט|כספ\.|בנק-קט|בנקט|משיכת מזומן|העברה באינטרנט|העברה בנקאית|^העברה\b|ביט|פייבוקס|paybox)/i;
 
 function formatNIS(num) {
@@ -43,6 +56,10 @@ export default function App() {
   const [showInternal, setShowInternal] = useState(false);
   const [showReviewPanel, setShowReviewPanel] = useState(false);
   const [showCommitmentsDetail, setShowCommitmentsDetail] = useState(false);
+  const [showLoanModal, setShowLoanModal] = useState(false);
+  const [loanForm, setLoanForm] = useState({
+    id: '', name: '', monthly: '', remainingPrincipal: '', totalPayments: '36', remainingPayments: '', endDate: '', dayOfMonth: '10'
+  });
   const [showForecastDetail, setShowForecastDetail] = useState(false);
 
   const [importSource, setImportSource] = useState('auto');
@@ -151,6 +168,89 @@ export default function App() {
       { onConflict: 'household_id,category' }
     );
     notify(isIgnored ? 'הוחזר לחישוב הצפי' : 'הוסר מהצפי וההתחייבויות');
+    loadAll();
+  }
+
+  const activeLoans = useMemo(() => {
+    const saved = [];
+    let defaultHidden = false;
+    budgets.forEach((b) => {
+      if (!b.category) return;
+      if (b.category === '__LOAN_HIDE_DEFAULT__' && Number(b.monthly_limit) === 1) {
+        defaultHidden = true;
+        return;
+      }
+      if (b.category.startsWith(KEY_LOAN_PREFIX)) {
+        try {
+          const parsed = JSON.parse(b.category.slice(KEY_LOAN_PREFIX.length));
+          saved.push({ ...parsed, dbCategory: b.category });
+        } catch {}
+      }
+    });
+
+    const list = saved.length > 0 ? saved : (defaultHidden ? [] : [DEFAULT_BANK_LOAN]);
+    const nowYM = new Date().toISOString().slice(0, 7);
+    const [ny, nm] = nowYM.split('-').map(Number);
+
+    return list.map((l) => {
+      const [by, bm] = (l.baseMonth || nowYM).split('-').map(Number);
+      const elapsed = Math.max(0, (ny - by) * 12 + (nm - bm));
+      const total = Number(l.totalPayments) || 0;
+      const paid = Math.min(total || 999, (Number(l.paidAsOfBase) || 0) + elapsed);
+      const remaining = total > 0 ? Math.max(0, total - paid) : Math.max(0, (Number(l.remainingPayments) || 0) - elapsed);
+      return { ...l, paid, remaining, total };
+    });
+  }, [budgets]);
+
+  async function saveLoan(e) {
+    e.preventDefault();
+    if (!householdId) return;
+    const total = parseInt(loanForm.totalPayments, 10) || 0;
+    const rem = parseInt(loanForm.remainingPayments, 10) || 0;
+    const paidAsOfBase = total > 0 ? Math.max(0, total - rem) : 0;
+    const id = loanForm.id || ('loan_' + Date.now());
+    const payload = {
+      id,
+      name: loanForm.name.trim(),
+      monthly: Number(loanForm.monthly) || 0,
+      remainingPrincipal: Number(loanForm.remainingPrincipal) || 0,
+      totalPayments: total,
+      paidAsOfBase,
+      remainingPayments: rem,
+      baseMonth: new Date().toISOString().slice(0, 7),
+      endDate: loanForm.endDate.trim(),
+      dayOfMonth: parseInt(loanForm.dayOfMonth, 10) || 10,
+    };
+
+    // Remove old row with same id if editing
+    const oldRow = budgets.find((b) => {
+      if (!b.category || !b.category.startsWith(KEY_LOAN_PREFIX)) return false;
+      try { return JSON.parse(b.category.slice(KEY_LOAN_PREFIX.length)).id === id; } catch { return false; }
+    });
+    if (oldRow) {
+      await supabase.from('budgets').delete().eq('household_id', householdId).eq('category', oldRow.category);
+    }
+
+    await supabase.from('budgets').upsert(
+      { household_id: householdId, category: KEY_LOAN_PREFIX + JSON.stringify(payload), monthly_limit: payload.monthly },
+      { onConflict: 'household_id,category' }
+    );
+    setShowLoanModal(false);
+    notify('ההלוואה נשמרה בהצלחה');
+    loadAll();
+  }
+
+  async function deleteLoan(loan) {
+    if (!householdId) return;
+    if (loan.isDefault) {
+      await supabase.from('budgets').upsert(
+        { household_id: householdId, category: '__LOAN_HIDE_DEFAULT__', monthly_limit: 1 },
+        { onConflict: 'household_id,category' }
+      );
+    } else if (loan.dbCategory) {
+      await supabase.from('budgets').delete().eq('household_id', householdId).eq('category', loan.dbCategory);
+    }
+    notify('ההלוואה הוסרה');
     loadAll();
   }
 
@@ -288,7 +388,7 @@ export default function App() {
   // Estimate expected monthly expenses for the selected month based on actuals + upcoming known commitments
   const monthlyForecast = useMemo(() => {
     if (filterMonth === 'all' || filterAccount !== 'all') {
-      return { hasUpcoming: false, upcomingTotal: 0, projectedExpense: expense, projectedNet: net, upcomingItems: [] };
+      return { hasUpcoming: false, upcomingTotal: 0, upcomingIncome: 0, projectedExpense: expense, projectedNet: net, projectedEndBalance: bankStatus.balance, projectedHeadroom: bankStatus.headroom, upcomingItems: [] };
     }
 
     const existingDescsInMonth = new Set(
@@ -373,19 +473,55 @@ export default function App() {
       });
     });
 
+    // D. Recurring bank income (salary / child allowance) not yet received in current month
+    let upcomingIncome = 0;
+    if (prevMonths.length > 0) {
+      const incMap = {};
+      transactions
+        .filter(
+          (t) =>
+            !t.is_internal &&
+            t.tx_type === 'income' &&
+            t.account === 'מזרחי טפחות' &&
+            prevMonths.includes((t.tx_date || '').slice(0, 7))
+        )
+        .forEach((t) => {
+          const key = (t.description || '').trim();
+          const m = (t.tx_date || '').slice(0, 7);
+          const amt = Number(t.amount);
+          if (!key || amt <= 0) return;
+          if (!incMap[key]) incMap[key] = { months: new Set(), lastAmount: amt, lastDate: t.tx_date };
+          incMap[key].months.add(m);
+          if (t.tx_date > incMap[key].lastDate) {
+            incMap[key].lastAmount = amt;
+            incMap[key].lastDate = t.tx_date;
+          }
+        });
+      Object.entries(incMap).forEach(([name, info]) => {
+        if (existingDescsInMonth.has(name)) return;
+        const isRegularInc = info.months.size >= 2 && /(משכור|שכר|קצב|קיצב|ביטוח לאומי|זיכוי)/i.test(name);
+        if (isRegularInc) upcomingIncome += info.lastAmount;
+      });
+    }
+
     upcomingItems.sort((a, b) => b.amount - a.amount);
     const upcomingTotal = upcomingItems.reduce((s, x) => s + x.amount, 0);
     const projectedExpense = expense + upcomingTotal;
-    const projectedNet = income - projectedExpense;
+    const projectedNet = (income + upcomingIncome) - projectedExpense;
+    const projectedEndBalance = bankStatus.balance + upcomingIncome - upcomingTotal;
+    const projectedHeadroom = projectedEndBalance + bankStatus.overdraft;
 
     return {
-      hasUpcoming: upcomingTotal > 0,
+      hasUpcoming: upcomingTotal > 0 || upcomingIncome > 0,
       upcomingTotal,
+      upcomingIncome,
       projectedExpense,
       projectedNet,
+      projectedEndBalance,
+      projectedHeadroom,
       upcomingItems,
     };
-  }, [transactions, filterMonth, filterAccount, availableMonths, creditCommitments, expense, income, net, ignoredCommitments]);
+  }, [transactions, filterMonth, filterAccount, availableMonths, creditCommitments, expense, income, net, ignoredCommitments, bankStatus]);
 
   const monthlyAverages = useMemo(() => {
     const activeMonths = availableMonths.length || 1;
@@ -907,8 +1043,10 @@ export default function App() {
                   <div className="text-base font-extrabold text-rose-600">{formatNIS(expense)}</div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-500">תזרים נטו</div>
-                  <div className={`text-base font-extrabold ${net >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>{formatNIS(net)}</div>
+                  <div className="text-[11px] text-slate-500">יתרה צפויה</div>
+                  <div className={`text-base font-extrabold ${monthlyForecast.projectedEndBalance >= 0 ? 'text-sky-600' : monthlyForecast.projectedHeadroom >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>
+                    {formatNIS(monthlyForecast.projectedEndBalance)}
+                  </div>
                 </div>
               </div>
               {monthlyForecast.hasUpcoming && (
@@ -919,8 +1057,10 @@ export default function App() {
                   <span className="text-indigo-900">
                     צפי הוצאות החודש: <strong>~{formatNIS(monthlyForecast.projectedExpense)}</strong>
                   </span>
-                  <span className={`font-bold ${monthlyForecast.projectedNet >= 0 ? 'text-indigo-700' : 'text-rose-600'}`}>
-                    נטו צפוי: {formatNIS(monthlyForecast.projectedNet)}
+                  <span className={`font-bold ${monthlyForecast.projectedHeadroom >= 0 ? 'text-indigo-700' : 'text-rose-600'}`}>
+                    {monthlyForecast.projectedHeadroom >= 0
+                      ? `מרווח צפוי: ${formatNIS(monthlyForecast.projectedHeadroom)}`
+                      : `חריגה צפויה: ${formatNIS(Math.abs(monthlyForecast.projectedHeadroom))}`}
                   </span>
                 </div>
               )}
@@ -966,15 +1106,21 @@ export default function App() {
               </div>
               <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between mb-2">
-                  <span className="text-sm text-slate-500">תזרים נטו</span>
+                  <span className="text-sm text-slate-500">יתרה צפויה בסוף החודש</span>
                   <Scale className="w-5 h-5 text-indigo-600" />
                 </div>
-                <div className={`text-2xl font-extrabold ${net >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>{formatNIS(net)}</div>
-                <div className="text-[11px] text-slate-500 mt-1">
-                  {monthlyForecast.hasUpcoming ? (
-                    <span>צפי נטו אחרי התחייבויות: <strong className={monthlyForecast.projectedNet >= 0 ? 'text-indigo-600' : 'text-rose-600'}>{formatNIS(monthlyForecast.projectedNet)}</strong></span>
+                <div className={`text-2xl font-extrabold ${monthlyForecast.projectedEndBalance >= 0 ? 'text-sky-600' : monthlyForecast.projectedHeadroom >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>
+                  {formatNIS(monthlyForecast.projectedEndBalance)}
+                </div>
+                <div className="text-[11px] mt-1">
+                  {monthlyForecast.projectedHeadroom >= 0 ? (
+                    <span className="text-slate-500">
+                      בתוך המסגרת · מרווח פנוי: <strong className="text-indigo-600">{formatNIS(monthlyForecast.projectedHeadroom)}</strong>
+                    </span>
                   ) : (
-                    <span>שיעור חיסכון: {savingsRate}%</span>
+                    <span className="text-rose-600 font-semibold">
+                      זהירות: חריגה צפויה מהמסגרת ב־{formatNIS(Math.abs(monthlyForecast.projectedHeadroom))}
+                    </span>
                   )}
                 </div>
               </div>
@@ -1104,6 +1250,83 @@ export default function App() {
                 )}
               </div>
             )}
+
+            {/* Active Loans Card (Amortization Schedule Tracker) */}
+            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-bold text-sm text-slate-900">הלוואות פעילות (לוח סילוקין)</h2>
+                  <p className="text-xs text-slate-500">
+                    סה״כ החזר חודשי: <strong>{formatNIS(activeLoans.reduce((s, l) => s + Number(l.monthly || 0), 0))}</strong> · יתרת קרן כוללת: <strong>{formatNIS(activeLoans.reduce((s, l) => s + Number(l.remainingPrincipal || 0), 0))}</strong>
+                  </p>
+                </div>
+                <button
+                  onClick={() => {
+                    setLoanForm({ id: '', name: '', monthly: '', remainingPrincipal: '', totalPayments: '36', remainingPayments: '', endDate: '', dayOfMonth: '10' });
+                    setShowLoanModal(true);
+                  }}
+                  className="text-xs font-semibold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-1.5 rounded-xl flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  הוסף הלוואה
+                </button>
+              </div>
+
+              {activeLoans.length === 0 ? (
+                <p className="text-xs text-slate-400 py-2">אין הלוואות פעילות מוגדרות</p>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {activeLoans.map((l) => {
+                    const pct = l.total > 0 ? Math.min(100, Math.round((l.paid / l.total) * 100)) : 0;
+                    return (
+                      <div key={l.id} className="bg-slate-50 border border-slate-100 rounded-xl p-3.5 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="font-bold text-sm text-slate-900">{l.name}</div>
+                            <div className="text-[11px] text-slate-500">
+                              כל {l.dayOfMonth || 10} לחודש {l.endDate ? `· סיום: ${l.endDate}` : ''}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-extrabold text-sm text-rose-600">{formatNIS(l.monthly)}/חודש</span>
+                            <button
+                              onClick={() => {
+                                setLoanForm({
+                                  id: l.id,
+                                  name: l.name,
+                                  monthly: String(l.monthly),
+                                  remainingPrincipal: String(l.remainingPrincipal),
+                                  totalPayments: String(l.total || 36),
+                                  remainingPayments: String(l.remaining),
+                                  endDate: l.endDate || '',
+                                  dayOfMonth: String(l.dayOfMonth || 10),
+                                });
+                                setShowLoanModal(true);
+                              }}
+                              className="text-[11px] text-indigo-600 hover:underline px-1"
+                            >
+                              ערוך
+                            </button>
+                            <button onClick={() => deleteLoan(l)} className="text-slate-400 hover:text-rose-600 p-0.5" title="מחק">
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex justify-between text-xs text-slate-600">
+                          <span>יתרת קרן: <strong>{formatNIS(l.remainingPrincipal)}</strong></span>
+                          <span>{l.total > 0 ? `${l.paid}/${l.total} שולמו (${l.remaining} נותרו)` : `${l.remaining} תש׳ נותרו`}</span>
+                        </div>
+                        {l.total > 0 && (
+                          <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+                            <div className="h-full bg-indigo-600 rounded-full" style={{ width: `${pct}%` }} />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             {/* Category Breakdown (Clean on both Mobile & Desktop) */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
@@ -1493,6 +1716,52 @@ export default function App() {
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowAddGoal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
               <button type="submit" className="px-4 py-2 rounded-xl text-sm font-semibold bg-slate-900 text-white">שמור</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showLoanModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form onSubmit={saveLoan} className="bg-white rounded-2xl max-w-md w-full p-6 space-y-3 shadow-xl">
+            <h3 className="font-bold text-lg">{loanForm.id ? 'עריכת הלוואה' : 'הוספת הלוואה פעילה'}</h3>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">שם ההלוואה (למשל: הלוואה בנקאית / רכב)</label>
+              <input type="text" required value={loanForm.name} onChange={(e) => setLoanForm({ ...loanForm, name: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">החזר חודשי (₪)</label>
+                <input type="number" step="0.01" required value={loanForm.monthly} onChange={(e) => setLoanForm({ ...loanForm, monthly: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">יתרת קרן (₪)</label>
+                <input type="number" step="0.01" required value={loanForm.remainingPrincipal} onChange={(e) => setLoanForm({ ...loanForm, remainingPrincipal: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">תשלומים שנותרו</label>
+                <input type="number" required value={loanForm.remainingPayments} onChange={(e) => setLoanForm({ ...loanForm, remainingPayments: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">סה״כ תשלומים במקור</label>
+                <input type="number" value={loanForm.totalPayments} onChange={(e) => setLoanForm({ ...loanForm, totalPayments: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">יום חיוב בחודש</label>
+                <input type="number" min="1" max="31" value={loanForm.dayOfMonth} onChange={(e) => setLoanForm({ ...loanForm, dayOfMonth: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">תאריך סיום</label>
+                <input type="text" placeholder="2028-10-10" value={loanForm.endDate} onChange={(e) => setLoanForm({ ...loanForm, endDate: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setShowLoanModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
+              <button type="submit" className="bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור הלוואה</button>
             </div>
           </form>
         </div>
