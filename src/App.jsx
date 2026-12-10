@@ -924,9 +924,15 @@ export default function App() {
                   </span>
                 </div>
               )}
-              <div className="pt-2 border-t border-slate-100 flex justify-between text-xs text-slate-600">
-                <span>תשלומים עתידיים פתוחים: <strong>{formatNIS(creditCommitments.futureInstallmentsTotal)}</strong></span>
-                <span>קבועים באשראי: <strong>{formatNIS(creditCommitments.recurringMonthlyTotal)}</strong></span>
+              <div
+                onClick={() => setShowCommitmentsDetail((v) => !v)}
+                className="pt-2 border-t border-slate-100 flex justify-between items-center text-xs text-slate-600 cursor-pointer hover:bg-slate-50 -mx-1 px-2 py-1.5 rounded-xl transition"
+              >
+                <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+                  <span>תשלומים עתידיים פתוחים: <strong>{formatNIS(creditCommitments.futureInstallmentsTotal)}</strong></span>
+                  <span>קבועים באשראי: <strong>{formatNIS(creditCommitments.recurringMonthlyTotal)}</strong></span>
+                </div>
+                <span className="text-indigo-600 font-semibold shrink-0">{showCommitmentsDetail ? 'הסתר' : 'פירוט'}</span>
               </div>
             </div>
 
