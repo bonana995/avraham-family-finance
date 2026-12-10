@@ -188,7 +188,8 @@ export default function App() {
       }
     });
 
-    const list = saved.length > 0 ? saved : (defaultHidden ? [] : [DEFAULT_BANK_LOAN]);
+    const hasSavedDefault = saved.some((l) => l.id === DEFAULT_BANK_LOAN.id);
+    const list = [...(!defaultHidden && !hasSavedDefault ? [DEFAULT_BANK_LOAN] : []), ...saved];
     const nowYM = new Date().toISOString().slice(0, 7);
     const [ny, nm] = nowYM.split('-').map(Number);
 
