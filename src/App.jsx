@@ -63,6 +63,10 @@ export default function App() {
   const [showLoanModal, setShowLoanModal] = useState(false);
   const [showCardModal, setShowCardModal] = useState(false);
   const [showSalaryModal, setShowSalaryModal] = useState(false);
+  const [showAiModal, setShowAiModal] = useState(false);
+  const [aiQuestion, setAiQuestion] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiMessages, setAiMessages] = useState([]);
   const [salaryInput, setSalaryInput] = useState('');
   const [cardForm, setCardForm] = useState({ cal: '', max: '' });
   const [showFixedModal, setShowFixedModal] = useState(false);
@@ -512,7 +516,9 @@ export default function App() {
         });
       Object.entries(incMap).forEach(([name, info]) => {
         if (existingDescsInMonth.has(name)) return;
-        const isRegularInc = info.months.size >= 2 && /(משכור|שכר|קצב|קיצב|ביטוח לאומי|זיכוי)/i.test(name);
+        const isRegularInc =
+          /(משכור|שכר|קצב|קיצב|ביטוח לאומי|ב\.\s*לאומי)/i.test(name) ||
+          (info.months.size >= 2 && /זיכוי/i.test(name));
         if (isRegularInc) upcomingIncome += info.lastAmount;
       });
     }
@@ -693,6 +699,74 @@ export default function App() {
     setShowSalaryModal(false);
     notify('צפי המשכורות החודשי עודכן');
     loadAll();
+  }
+
+  async function askAiAdvisor(customQ) {
+    const q = (customQ || aiQuestion).trim();
+    if (!q || aiLoading) return;
+    setAiLoading(true);
+    setAiQuestion('');
+    setAiMessages((prev) => [...prev, { role: 'user', text: q }]);
+
+    const contextPayload = {
+      selectedMonth: organizedSummary.refMonth,
+      bankStatus: {
+        currentBalance: bankStatus.balance,
+        overdraftLimit: -bankStatus.overdraft,
+        headroomLeft: bankStatus.headroom,
+      },
+      incomeReceivedThisMonth: income,
+      expectedRemainingIncomeThisMonth: organizedSummary.remainingIncomeExpected,
+      bankFixedDebits: {
+        total: organizedSummary.bankFixedTotal,
+        alreadyPaid: organizedSummary.bankFixedPaid,
+        stillRemainingThisMonth: organizedSummary.bankFixedRemaining,
+        items: organizedSummary.bankFixedItems.map((i) => ({ name: i.name, amount: i.amount, paid: i.paid })),
+      },
+      creditCards: {
+        calTotal: organizedSummary.calDisplayTotal,
+        calRecurringSum: organizedSummary.calRecurringSum,
+        maxTotal: organizedSummary.maxDisplayTotal,
+        maxRecurringSum: organizedSummary.maxRecurringSum,
+        futureInstallmentsTotal: creditCommitments.futureInstallmentsTotal,
+        installments: creditCommitments.installmentsList.map((i) => ({
+          name: i.description,
+          monthly: i.monthlyAmount,
+          remainingCount: i.remainingCount,
+          remainingTotal: i.remainingTotal,
+        })),
+      },
+      projectedEndOfMonthBankBalance: organizedSummary.endBalanceBankOnly,
+      activeLoans: activeLoans.map((l) => ({
+        name: l.name,
+        monthly: l.monthly,
+        remainingPrincipal: l.remainingPrincipal,
+        remainingPayments: l.remaining,
+        endDate: l.endDate,
+      })),
+      topCategoriesThisMonth: categoryBreakdown.slice(0, 6).map((c) => ({ category: c.cat, amount: c.value })),
+    };
+
+    try {
+      const res = await fetch('/api/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: q, context: contextPayload }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        const msg = data.error === 'MISSING_KEY'
+          ? 'כדי להפעיל את היועץ, יש להוסיף את המפתח GEMINI_API_KEY ב-Vercel (תחת Settings → Environment Variables) ולבצע Redeploy.'
+          : (data.message || 'שגיאה בקבלת תשובה מה-AI');
+        setAiMessages((prev) => [...prev, { role: 'assistant', text: msg, isError: true }]);
+      } else {
+        setAiMessages((prev) => [...prev, { role: 'assistant', text: data.answer }]);
+      }
+    } catch {
+      setAiMessages((prev) => [...prev, { role: 'assistant', text: 'שגיאת חיבור לשרת ה-AI', isError: true }]);
+    } finally {
+      setAiLoading(false);
+    }
   }
 
   async function saveManualFixed(e) {
@@ -1137,6 +1211,13 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2">
+            <button
+              onClick={() => setShowAiModal(true)}
+              className="bg-slate-900 hover:bg-slate-800 text-white px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1.5 shadow-sm"
+            >
+              <Sparkles className="w-4 h-4 text-amber-300" />
+              <span>יועץ AI</span>
+            </button>
             <button onClick={() => setShowAddTx(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1 shadow-sm">
               <Plus className="w-4 h-4" />
               <span className="hidden sm:inline">תנועה חדשה</span>
@@ -2050,6 +2131,92 @@ export default function App() {
               <button type="submit" className="bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור הלוואה</button>
             </div>
           </form>
+        </div>
+      )}
+
+      {showAiModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full max-h-[85vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-amber-300" />
+                <div>
+                  <h3 className="font-bold text-base">יועץ AI זוגי (Gemini)</h3>
+                  <p className="text-[11px] text-slate-300">מנתח את הנתונים האמיתיים שלכם בזמן אמת</p>
+                </div>
+              </div>
+              <button onClick={() => setShowAiModal(false)} className="text-slate-300 hover:text-white p-1">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50">
+              {aiMessages.length === 0 && (
+                <div className="space-y-2">
+                  <p className="text-xs text-slate-500">שאלו כל שאלה על המצב שלכם, או בחרו שאלה מהירה:</p>
+                  <div className="flex flex-wrap gap-2">
+                    {[
+                      'נתח לי את המצב החודש ואיפה אפשר לקצץ',
+                      'מה עוד צפוי להיכנס ולרדת עד סוף החודש?',
+                      'איך להימנע מחריגה מהמסגרת בתחילת החודש הבא?',
+                    ].map((preset) => (
+                      <button
+                        key={preset}
+                        onClick={() => askAiAdvisor(preset)}
+                        className="text-xs bg-white hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 text-slate-700 px-3 py-2 rounded-xl text-right transition"
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {aiMessages.map((m, idx) => (
+                <div
+                  key={idx}
+                  className={`p-3 rounded-2xl text-sm whitespace-pre-wrap leading-relaxed ${
+                    m.role === 'user'
+                      ? 'bg-indigo-600 text-white mr-8'
+                      : m.isError
+                      ? 'bg-rose-50 border border-rose-200 text-rose-800 ml-4'
+                      : 'bg-white border border-slate-200 text-slate-800 ml-4 shadow-sm'
+                  }`}
+                >
+                  {m.text}
+                </div>
+              ))}
+
+              {aiLoading && (
+                <div className="bg-white border border-slate-200 text-slate-500 p-3 rounded-2xl text-xs ml-8 animate-pulse">
+                  מחשב ומנתח את הנתונים שלכם...
+                </div>
+              )}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                askAiAdvisor();
+              }}
+              className="p-3 bg-white border-t border-slate-200 flex gap-2"
+            >
+              <input
+                type="text"
+                value={aiQuestion}
+                onChange={(e) => setAiQuestion(e.target.value)}
+                placeholder="שאלו את ה-AI על החשבון, כאל, מקס או הלוואות..."
+                className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm"
+              />
+              <button
+                type="submit"
+                disabled={aiLoading || !aiQuestion.trim()}
+                className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 py-2 rounded-xl text-sm font-semibold"
+              >
+                שלח
+              </button>
+            </form>
+          </div>
         </div>
       )}
 
