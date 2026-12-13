@@ -57,21 +57,23 @@ export async function parseStatementFile(file) {
 
   let headerIdx = rows.findIndex((r) => {
     const j = r.join(' ');
-    return j.includes('תאריך') && (j.includes('סכום') || j.includes('חובה') || j.includes('זכות') || j.includes('שם בית עסק') || j.includes('תיאור'));
+    return j.includes('תאריך') && (j.includes('סכום') || j.includes('חובה') || j.includes('זכות') || j.includes('בית עסק') || j.includes('בית העסק') || j.includes('תיאור'));
   });
   if (headerIdx === -1) headerIdx = 0;
 
-  const headers = (rows[headerIdx] || []).map((h) => String(h || '').trim());
+  const headers = (rows[headerIdx] || []).map((h) => String(h || '').replace(/\s+/g, ' ').trim());
   const titleText = rows.slice(0, headerIdx).map((r) => r.join(' ')).join(' ');
   const detectedSource = detectSource(headers, titleText, file.name);
 
   const findCol = (keys) => headers.findIndex((h) => keys.some((k) => h.includes(k)));
   const dateCol = findCol(['תאריך עסקה', 'תאריך']);
-  const descCol = findCol(['שם בית עסק', 'תיאור', 'פרטים', 'תנועה']);
+  const descCol = findCol(['שם בית העסק', 'שם בית עסק', 'תיאור', 'פרטים', 'תנועה']);
   const debitCol = findCol(['חובה']);
   const creditCol = findCol(['זכות']);
-  const chargeCol = findCol(['סכום חיוב', 'סכום החיוב', 'סכום']);
-  const noteCol = findCol(['הערות', 'פירוט', 'תשלומים']);
+  const chargeCol = findCol(['סכום חיוב', 'סכום החיוב', 'סכום עסקה', 'סכום']);
+  const txAmountCol = findCol(['סכום עסקה', 'סכום']);
+  const billingDateCol = findCol(['תאריך חיוב']);
+  const noteCol = findCol(['הערות', 'פירוט', 'תשלומים', 'סוג עסקה']);
   const balanceCol = findCol(['יתרה']);
 
   const out = [];
@@ -90,7 +92,11 @@ export async function parseStatementFile(file) {
       if (cred > 0) { amount = cred; tx_type = 'income'; }
       else if (deb > 0) { amount = deb; tx_type = 'expense'; }
     } else if (chargeCol >= 0) {
-      const val = parseNum(row[chargeCol]);
+      let rawVal = row[chargeCol];
+      if ((rawVal === '' || rawVal === null || rawVal === undefined) && txAmountCol >= 0) {
+        rawVal = row[txAmountCol];
+      }
+      const val = parseNum(rawVal);
       if (val < 0) { amount = Math.abs(val); tx_type = 'income'; }
       else { amount = val; tx_type = 'expense'; }
     }
@@ -99,10 +105,13 @@ export async function parseStatementFile(file) {
     let installment_current = null;
     let installment_total = null;
     const note = noteCol >= 0 ? String(row[noteCol] || '') : '';
-    const combinedInst = description + ' ' + note;
-    let instMatch = combinedInst.match(/(?:תשלום\s*)?(\d+)\s*(?:מתוך|מ-|מ)\s*(\d+)/);
-    if (!instMatch && note) {
-      instMatch = note.match(/\b(\d{1,2})\s*\/\s*(\d{1,2})\b/);
+    const fullRowText = row.map((c) => String(c || '')).join(' ');
+    const combinedInst = description + ' ' + note + ' ' + fullRowText;
+    let instMatch = combinedInst.match(/(?:תשלום\s*(?:מס\'?\s*)?)?(\d+)\s*(?:מתוך|מ-|מ\s+)\s*(\d+)/);
+    if (!instMatch) {
+      // Match "תשלום 3/12" anywhere or "3/12" in note/type columns (avoiding dates like DD/MM/YYYY)
+      instMatch = combinedInst.match(/תשלום\s*(\d{1,2})\s*\/\s*(\d{1,2})(?!\s*\/)/) ||
+        (note ? note.match(/(?:^|\s)(\d{1,2})\s*\/\s*(\d{1,2})(?:$|\s)/) : null);
     }
     if (instMatch) {
       const cur = parseInt(instMatch[1], 10);
@@ -113,11 +122,32 @@ export async function parseStatementFile(file) {
       }
     }
 
+    let finalDate = tx_date;
+    if (billingDateCol >= 0 && row[billingDateCol]) {
+      const bDate = normalizeDate(row[billingDateCol]);
+      if (bDate) {
+        const [by, bm, bd] = bDate.split('-').map(Number);
+        let sy = by;
+        let sm = bd <= 15 ? bm - 1 : bm;
+        if (sm <= 0) { sm = 12; sy -= 1; }
+        const spendMonth = `${sy}-${String(sm).padStart(2, '0')}`;
+        if (tx_date.slice(0, 7) < spendMonth) {
+          finalDate = `${spendMonth}-${bDate.slice(8, 10)}`;
+        }
+      }
+    }
+
     const balance = balanceCol >= 0 && row[balanceCol] !== '' ? parseNum(row[balanceCol]) : null;
-    out.push({ tx_date, description, amount, tx_type, installment_current, installment_total, balance });
+    out.push({ tx_date: finalDate, description, amount, tx_type, installment_current, installment_total, balance });
   }
-  const withBal = out.filter((r) => r.balance !== null).sort((a, b) => b.tx_date.localeCompare(a.tx_date));
-  const latestBalance = withBal.length > 0 ? withBal[0].balance : null;
+  const withBal = out.filter((r) => r.balance !== null);
+  let latestBalance = null;
+  if (withBal.length > 0) {
+    const isAscending = withBal[0].tx_date < withBal[withBal.length - 1].tx_date;
+    const maxDate = withBal.reduce((m, r) => (r.tx_date > m ? r.tx_date : m), withBal[0].tx_date);
+    const onMaxDate = withBal.filter((r) => r.tx_date === maxDate);
+    latestBalance = isAscending ? onMaxDate[onMaxDate.length - 1].balance : onMaxDate[0].balance;
+  }
   return { rows: out, detectedSource, latestBalance };
 }
 

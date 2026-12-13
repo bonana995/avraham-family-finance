@@ -77,6 +77,7 @@ export default function App() {
   const [importOwner, setImportOwner] = useState('משותף');
   const [pendingRows, setPendingRows] = useState([]);
   const [pendingLatestBalance, setPendingLatestBalance] = useState(null);
+  const [pendingImportAccount, setPendingImportAccount] = useState(null);
   const [toast, setToast] = useState(null);
 
   const [showBankModal, setShowBankModal] = useState(false);
@@ -844,6 +845,7 @@ export default function App() {
       });
       setPendingRows(prepared);
       setPendingLatestBalance(source === 'מזרחי טפחות' ? latestBalance : null);
+      setPendingImportAccount(source);
     } catch (err) {
       console.error(err);
       notify('שגיאה בקריאת הקובץ', 'error');
@@ -851,6 +853,22 @@ export default function App() {
   }
 
   async function confirmImport() {
+    const existingByHash = new Map(transactions.map((t) => [t.external_hash, t]));
+    const toUpdateInst = pendingRows.filter((r) => {
+      if (!r.isDuplicate || !r.installment_total) return false;
+      const ex = existingByHash.get(r.external_hash);
+      return ex && !ex.installment_total;
+    });
+    for (const r of toUpdateInst) {
+      const ex = existingByHash.get(r.external_hash);
+      if (ex) {
+        await supabase
+          .from('transactions')
+          .update({ installment_current: r.installment_current, installment_total: r.installment_total })
+          .eq('id', ex.id);
+      }
+    }
+
     const toInsert = pendingRows
       .filter((r) => !r.isDuplicate)
       .map(({ tempId, isDuplicate, ...row }) => row);
@@ -861,11 +879,24 @@ export default function App() {
         { onConflict: 'household_id,category' }
       );
     }
+    if (householdId && pendingImportAccount === 'כאל') {
+      await supabase.from('budgets').upsert(
+        { household_id: householdId, category: KEY_CAL_UPCOMING, monthly_limit: 0 },
+        { onConflict: 'household_id,category' }
+      );
+    }
+    if (householdId && pendingImportAccount === 'מקס') {
+      await supabase.from('budgets').upsert(
+        { household_id: householdId, category: KEY_MAX_UPCOMING, monthly_limit: 0 },
+        { onConflict: 'household_id,category' }
+      );
+    }
 
     if (!toInsert.length) {
-      notify('כל השורות בקובץ כבר קיימות במערכת (היתרה עודכנה)', 'info');
+      notify(toUpdateInst.length > 0 ? `עודכנו פרטי תשלומים ל-${toUpdateInst.length} עסקאות קיימות` : 'כל השורות בקובץ כבר קיימות במערכת (היתרה עודכנה)', 'info');
       setPendingRows([]);
       setPendingLatestBalance(null);
+      setPendingImportAccount(null);
       loadAll();
       return;
     }
@@ -878,6 +909,7 @@ export default function App() {
       notify(`נשמרו ${toInsert.length} תנועות חדשות בענן!`);
       setPendingRows([]);
       setPendingLatestBalance(null);
+      setPendingImportAccount(null);
       setActiveTab('dashboard');
       loadAll();
     }
@@ -956,9 +988,21 @@ export default function App() {
 
   async function clearAccountTransactions() {
     if (!householdId) return;
-    await supabase.from('transactions').delete().eq('household_id', householdId).eq('account', accountToClear);
+    let query = supabase.from('transactions').delete().eq('household_id', householdId);
+    if (accountToClear !== 'ALL') {
+      query = query.eq('account', accountToClear);
+    }
+    await query;
+    if (accountToClear === 'ALL') {
+      await supabase.from('budgets').upsert([
+        { household_id: householdId, category: KEY_CAL_UPCOMING, monthly_limit: 0 },
+        { household_id: householdId, category: KEY_MAX_UPCOMING, monthly_limit: 0 },
+      ], { onConflict: 'household_id,category' });
+      notify('כל התנועות נמחקו — אפשר להתחיל נקי מחדש!');
+    } else {
+      notify(`כל התנועות של ${accountToClear} נמחקו`);
+    }
     setClearAccountModal(false);
-    notify(`כל התנועות של ${accountToClear} נמחקו`);
     loadAll();
   }
 
@@ -2090,9 +2134,10 @@ export default function App() {
             <h3 className="font-bold text-lg">ניקוי תנועות לפי חשבון</h3>
             <p className="text-xs text-slate-500">בחרו את החשבון שממנו תרצו למחוק את כל התנועות כדי לטעון מחדש בצורה נקייה:</p>
             <select value={accountToClear} onChange={(e) => setAccountToClear(e.target.value)} className="w-full border rounded-xl px-3 py-2 text-sm">
-              <option value="מזרחי טפחות">בנק מזרחי טפחות</option>
-              <option value="כאל">כרטיס כאל</option>
-              <option value="מקס">כרטיס מקס</option>
+              <option value="ALL">איפוס מלא — מחק את כל החשבונות (התחלה מחדש)</option>
+              <option value="מזרחי טפחות">בנק מזרחי טפחות בלבד</option>
+              <option value="כאל">כרטיס כאל בלבד</option>
+              <option value="מקס">כרטיס מקס בלבד</option>
             </select>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setClearAccountModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
