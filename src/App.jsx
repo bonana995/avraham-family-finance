@@ -67,6 +67,11 @@ export default function App() {
   const [aiQuestion, setAiQuestion] = useState('');
   const [aiLoading, setAiLoading] = useState(false);
   const [aiMessages, setAiMessages] = useState([]);
+  const [aiCategorizing, setAiCategorizing] = useState(false);
+  const [aiAuditText, setAiAuditText] = useState('');
+  const [aiAuditing, setAiAuditing] = useState(false);
+  const [visionLoading, setVisionLoading] = useState(false);
+  const [visionResult, setVisionResult] = useState(null);
   const [salaryInput, setSalaryInput] = useState('');
   const [cardForm, setCardForm] = useState({ cal: '', max: '' });
   const [showFixedModal, setShowFixedModal] = useState(false);
@@ -810,6 +815,170 @@ export default function App() {
       return { account: acc, lastDate: dates[0] || null };
     });
   }, [transactions]);
+
+  async function aiAutoCategorizeAll() {
+    if (!householdId || reviewGroups.length === 0 || aiCategorizing) return;
+    setAiCategorizing(true);
+    try {
+      const batch = reviewGroups.slice(0, 30).map((g) => ({
+        description: g.key,
+        amount: g.sample.amount,
+        tx_type: g.sample.tx_type,
+      }));
+      const res = await fetch('/api/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'categorize',
+          items: batch,
+          categories: CATEGORIES.map((c) => c.id).filter((id) => id !== 'לא מסווג'),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify(data.message || 'שגיאה בסיווג AI', 'error');
+        return;
+      }
+      const validSet = new Set(CATEGORIES.map((c) => c.id));
+      const mappings = (data.mappings || []).filter((m) => m.description && validSet.has(m.category));
+      let updatedCount = 0;
+      for (const m of mappings) {
+        const grp = reviewGroups.find((g) => g.key === m.description);
+        if (!grp) continue;
+        await supabase.from('transactions').update({ category: m.category, needs_review: false }).in('id', grp.ids);
+        await supabase.from('category_rules').upsert(
+          { household_id: householdId, keyword: m.description, category: m.category },
+          { onConflict: 'household_id,keyword' }
+        );
+        updatedCount += grp.ids.length;
+      }
+      notify(`ה-AI סיווג אוטומטית ${updatedCount} תנועות ושמר את הכללים!`);
+      loadAll();
+    } catch {
+      notify('שגיאה בחיבור ל-AI', 'error');
+    } finally {
+      setAiCategorizing(false);
+    }
+  }
+
+  async function runAiAudit() {
+    if (aiAuditing) return;
+    setAiAuditing(true);
+    try {
+      const recentTx = visibleForKPI.slice(0, 60).map((t) => ({
+        date: t.tx_date,
+        desc: t.description,
+        amount: t.amount,
+        type: t.tx_type,
+        account: t.account,
+        category: t.category,
+      }));
+      const res = await fetch('/api/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'audit',
+          context: {
+            month: organizedSummary.refMonth,
+            bankBalance: bankStatus.balance,
+            overdraftLimit: -bankStatus.overdraft,
+            calTotal: organizedSummary.calDisplayTotal,
+            maxTotal: organizedSummary.maxDisplayTotal,
+            bankFixedTotal: organizedSummary.bankFixedTotal,
+            recentTransactions: recentTx,
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) notify(data.message || 'שגיאה בסריקת AI', 'error');
+      else setAiAuditText(data.answer || '');
+    } catch {
+      notify('שגיאה בחיבור ל-AI', 'error');
+    } finally {
+      setAiAuditing(false);
+    }
+  }
+
+  async function handleVisionFile(file) {
+    if (!file) return;
+    setVisionLoading(true);
+    setVisionResult(null);
+    try {
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1]);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch('/api/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'vision',
+          imageBase64: base64,
+          mimeType: file.type || 'image/jpeg',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) notify(data.message || 'לא הצלחתי לנתח את התמונה', 'error');
+      else setVisionResult(data);
+    } catch {
+      notify('שגיאה בקריאת התמונה', 'error');
+    } finally {
+      setVisionLoading(false);
+    }
+  }
+
+  async function saveVisionResult() {
+    if (!visionResult || !householdId) return;
+    let msgParts = [];
+    if (visionResult.bankBalance !== null && visionResult.bankBalance !== undefined && !isNaN(Number(visionResult.bankBalance))) {
+      await supabase.from('budgets').upsert(
+        { household_id: householdId, category: KEY_BANK_BALANCE, monthly_limit: Number(visionResult.bankBalance) },
+        { onConflict: 'household_id,category' }
+      );
+      msgParts.push(`יתרת בנק עודכנה ל-${formatNIS(visionResult.bankBalance)}`);
+    }
+    if (visionResult.overdraftLimit !== null && visionResult.overdraftLimit !== undefined && Number(visionResult.overdraftLimit) > 0) {
+      await supabase.from('budgets').upsert(
+        { household_id: householdId, category: KEY_OVERDRAFT_LIMIT, monthly_limit: Number(visionResult.overdraftLimit) },
+        { onConflict: 'household_id,category' }
+      );
+    }
+    const txs = Array.isArray(visionResult.transactions) ? visionResult.transactions : [];
+    if (txs.length > 0) {
+      const acc = ['מזרחי טפחות', 'כאל', 'מקס'].includes(visionResult.account) ? visionResult.account : 'מזרחי טפחות';
+      const rowsToSave = txs
+        .filter((r) => r.description && Number(r.amount) > 0)
+        .map((r) => {
+          const dt = /^\d{4}-\d{2}-\d{2}$/.test(r.tx_date || '') ? r.tx_date : new Date().toISOString().slice(0, 10);
+          const amt = Math.abs(Number(r.amount));
+          const isInc = r.tx_type === 'income';
+          const cat = autoCategorize(r.description, isInc, rules);
+          const isInt = isInternalCreditCharge(r.description, acc);
+          return {
+            household_id: householdId,
+            tx_date: dt,
+            description: r.description,
+            amount: amt,
+            tx_type: isInc ? 'income' : 'expense',
+            category: isInt ? 'לא מסווג' : cat.category,
+            account: acc,
+            owner_role: importOwner,
+            needs_review: !isInt && cat.needsReview,
+            is_internal: isInt,
+            external_hash: `${dt}|${r.description}|${amt.toFixed(2)}|${acc}`,
+          };
+        });
+      if (rowsToSave.length > 0) {
+        await supabase.from('transactions').upsert(rowsToSave, { onConflict: 'household_id,external_hash', ignoreDuplicates: true });
+        msgParts.push(`נשמרו ${rowsToSave.length} תנועות`);
+      }
+    }
+    notify(msgParts.length ? msgParts.join(' · ') : 'הנתונים נשמרו');
+    setVisionResult(null);
+    loadAll();
+  }
 
   const insights = useMemo(() => {
     const idx = availableMonths.indexOf(filterMonth);
@@ -1564,19 +1733,32 @@ export default function App() {
             {/* Collapsible Review Banner (Keeps Home calm until clicked!) */}
             {reviewGroups.length > 0 && (
               <div className="bg-white rounded-2xl border border-indigo-200 shadow-sm overflow-hidden">
-                <button
-                  onClick={() => setShowReviewPanel(!showReviewPanel)}
-                  className="w-full px-5 py-3 bg-indigo-50/70 flex items-center justify-between text-right"
-                >
-                  <div className="flex items-center gap-2">
+                <div className="w-full px-4 sm:px-5 py-3 bg-indigo-50/70 flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    onClick={() => setShowReviewPanel(!showReviewPanel)}
+                    className="flex items-center gap-2 text-right"
+                  >
                     <Sparkles className="w-4 h-4 text-indigo-600" />
                     <span className="font-bold text-sm">יש {reviewGroups.length} עסקים שממתינים לסיווג</span>
+                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={aiAutoCategorizeAll}
+                      disabled={aiCategorizing}
+                      className="text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-3 py-1.5 rounded-xl flex items-center gap-1 transition"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                      {aiCategorizing ? 'מסווג...' : 'סווג הכל עם AI'}
+                    </button>
+                    <button
+                      onClick={() => setShowReviewPanel(!showReviewPanel)}
+                      className="text-xs text-indigo-700 font-semibold flex items-center gap-1"
+                    >
+                      {showReviewPanel ? 'הסתר' : 'פתח'}
+                      {showReviewPanel ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                    </button>
                   </div>
-                  <span className="text-xs text-indigo-700 font-semibold flex items-center gap-1">
-                    {showReviewPanel ? 'הסתר' : 'פתח לסידור'}
-                    {showReviewPanel ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                  </span>
-                </button>
+                </div>
                 {showReviewPanel && (
                   <div className="divide-y divide-slate-100">
                     {reviewGroups.slice(0, 6).map((g) => (
@@ -1723,19 +1905,37 @@ export default function App() {
 
                 {/* Insights + Top 3 Merchants */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="bg-gradient-to-br from-indigo-600 to-slate-900 text-white p-5 rounded-2xl shadow-sm space-y-2">
-                    <div className="flex items-center gap-2 text-indigo-200 text-xs font-semibold">
-                      <TrendingUp className="w-4 h-4" />
-                      <span>תובנה חודשית</span>
+                  <div className="bg-gradient-to-br from-indigo-600 to-slate-900 text-white p-5 rounded-2xl shadow-sm space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-indigo-200 text-xs font-semibold">
+                        <TrendingUp className="w-4 h-4" />
+                        <span>תובנה חודשית + גלאי כפילויות AI</span>
+                      </div>
+                      <button
+                        onClick={runAiAudit}
+                        disabled={aiAuditing}
+                        className="text-[11px] font-semibold bg-white/15 hover:bg-white/25 text-white px-2.5 py-1 rounded-lg flex items-center gap-1 transition"
+                      >
+                        <Sparkles className="w-3 h-3 text-amber-300" />
+                        {aiAuditing ? 'סורק...' : 'סרוק כפילויות וחריגות'}
+                      </button>
                     </div>
                     <div className="text-sm">
-                      {insights.prevMonth && insights.diffPct !== null ? (
-                        <p>הוצאות החודש {insights.diffPct > 0 ? `גבוהות ב-${insights.diffPct}%` : `נמוכות ב-${Math.abs(insights.diffPct)}%`} לעומת {insights.prevMonth}.</p>
+                      {aiAuditText ? (
+                        <div className="text-xs leading-relaxed whitespace-pre-wrap text-indigo-50 bg-white/10 p-3 rounded-xl">
+                          {aiAuditText}
+                        </div>
                       ) : (
-                        <p>מציג נתונים לתקופה שנבחרה.</p>
-                      )}
-                      {insights.biggestJump && insights.biggestJump.diff > 0 && (
-                        <p className="text-indigo-100 text-xs mt-1">עלייה בולטת: <strong>{insights.biggestJump.cat}</strong> (+{formatNIS(insights.biggestJump.diff)}).</p>
+                        <>
+                          {insights.prevMonth && insights.diffPct !== null ? (
+                            <p>הוצאות החודש {insights.diffPct > 0 ? `גבוהות ב-${insights.diffPct}%` : `נמוכות ב-${Math.abs(insights.diffPct)}%`} לעומת {insights.prevMonth}.</p>
+                          ) : (
+                            <p>לחצו על "סרוק כפילויות וחריגות" כדי שה-AI יחפש חיובים כפולים וקפיצות החודש.</p>
+                          )}
+                          {insights.biggestJump && insights.biggestJump.diff > 0 && (
+                            <p className="text-indigo-100 text-xs mt-1">עלייה בולטת: <strong>{insights.biggestJump.cat}</strong> (+{formatNIS(insights.biggestJump.diff)}).</p>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
@@ -1789,6 +1989,54 @@ export default function App() {
                 <span className="text-sm font-semibold block">לחצו לבחירת קובץ Excel, CSV או PDF</span>
                 <input type="file" accept=".xlsx,.xls,.csv,.pdf" onChange={(e) => handleFileSelect(e.target.files?.[0])} className="hidden" />
               </label>
+            </div>
+
+            {/* Vision Screenshot / Receipt Import via AI */}
+            <div className="bg-white p-6 rounded-2xl border border-indigo-200 shadow-sm space-y-4">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-indigo-600" />
+                <h2 className="text-lg font-bold">קליטה מצילום מסך או תמונה (AI)</h2>
+              </div>
+              <p className="text-xs sm:text-sm text-slate-500">
+                צלמו מסך מהאפליקציה של הבנק, כאל, מקס או קבלה — וה-AI יוציא את היתרה והתנועות ישירות לאפליקציה.
+              </p>
+              <label className="block border-2 border-dashed border-indigo-200 hover:border-indigo-500 rounded-2xl p-6 text-center cursor-pointer bg-indigo-50/30 transition">
+                <Sparkles className="w-7 h-7 text-indigo-600 mx-auto mb-1.5" />
+                <span className="text-sm font-semibold block">
+                  {visionLoading ? 'ה-AI מנתח את התמונה...' : 'לחצו להעלאת צילום מסך / תמונה'}
+                </span>
+                <input type="file" accept="image/*" onChange={(e) => handleVisionFile(e.target.files?.[0])} className="hidden" />
+              </label>
+
+              {visionResult && (
+                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-sm text-slate-900">{visionResult.summary || 'נתונים שזוהו מהתמונה'}</div>
+                      <div className="text-xs text-slate-500">
+                        {visionResult.bankBalance !== null && visionResult.bankBalance !== undefined && `יתרה: ${formatNIS(visionResult.bankBalance)} · `}
+                        {Array.isArray(visionResult.transactions) && `${visionResult.transactions.length} תנועות זוהו`}
+                      </div>
+                    </div>
+                    <button
+                      onClick={saveVisionResult}
+                      className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-xl text-xs font-semibold"
+                    >
+                      שמור בענן
+                    </button>
+                  </div>
+                  {Array.isArray(visionResult.transactions) && visionResult.transactions.length > 0 && (
+                    <div className="max-h-40 overflow-y-auto space-y-1">
+                      {visionResult.transactions.map((t, i) => (
+                        <div key={i} className="flex justify-between text-xs bg-white px-3 py-1.5 rounded-lg border border-slate-100">
+                          <span>{t.tx_date} · {t.description}</span>
+                          <span className="font-bold">{formatNIS(t.amount)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {pendingRows.length > 0 && (
