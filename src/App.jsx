@@ -18,6 +18,7 @@ const KEY_IGNORE_PREFIX = '__IGNORE_COMMITMENT__:';
 const KEY_LOAN_PREFIX = '__LOAN__:';
 const KEY_CAL_UPCOMING = '__CAL_UPCOMING__';
 const KEY_MAX_UPCOMING = '__MAX_UPCOMING__';
+const KEY_EXPECTED_SALARIES = '__EXPECTED_SALARIES__';
 const KEY_FIXED_PREFIX = '__FIXED_ITEM__:';
 const DEFAULT_BANK_LOAN = {
   id: 'loan_bank_20k',
@@ -61,6 +62,8 @@ export default function App() {
   const [showCommitmentsDetail, setShowCommitmentsDetail] = useState(false);
   const [showLoanModal, setShowLoanModal] = useState(false);
   const [showCardModal, setShowCardModal] = useState(false);
+  const [showSalaryModal, setShowSalaryModal] = useState(false);
+  const [salaryInput, setSalaryInput] = useState('');
   const [cardForm, setCardForm] = useState({ cal: '', max: '' });
   const [showFixedModal, setShowFixedModal] = useState(false);
   const [fixedForm, setFixedForm] = useState({ name: '', amount: '', account: 'מזרחי טפחות', day: '10' });
@@ -536,9 +539,11 @@ export default function App() {
   const cardOverrides = useMemo(() => {
     const calRow = budgets.find((b) => b.category === KEY_CAL_UPCOMING);
     const maxRow = budgets.find((b) => b.category === KEY_MAX_UPCOMING);
+    const salRow = budgets.find((b) => b.category === KEY_EXPECTED_SALARIES);
     return {
       cal: calRow && Number(calRow.monthly_limit) > 0 ? Number(calRow.monthly_limit) : null,
       max: maxRow && Number(maxRow.monthly_limit) > 0 ? Number(maxRow.monthly_limit) : null,
+      expectedSalaries: salRow && Number(salRow.monthly_limit) > 0 ? Number(salRow.monthly_limit) : null,
     };
   }, [budgets]);
 
@@ -627,10 +632,13 @@ export default function App() {
     const calDisplayTotal = cardOverrides.cal !== null ? cardOverrides.cal : (calFileTotal || calRecurringSum);
     const maxDisplayTotal = cardOverrides.max !== null ? cardOverrides.max : (maxFileTotal || maxRecurringSum);
 
-    const totalOutflowMonth = bankFixedTotal + bankVariablePaid + calDisplayTotal + maxDisplayTotal;
-    const endBalanceBankOnly = bankStatus.balance + monthlyForecast.upcomingIncome - bankFixedRemaining;
-    const endBalanceAfterCards = endBalanceBankOnly - calDisplayTotal - maxDisplayTotal;
-    const headroomAfterCards = endBalanceAfterCards + bankStatus.overdraft;
+    const totalCardsNextMonth = calDisplayTotal + maxDisplayTotal;
+    const totalOutflowMonth = bankFixedTotal + bankVariablePaid + totalCardsNextMonth;
+    const remainingIncomeExpected = cardOverrides.expectedSalaries !== null
+      ? Math.max(0, cardOverrides.expectedSalaries - income)
+      : monthlyForecast.upcomingIncome;
+    const endBalanceBankOnly = bankStatus.balance + remainingIncomeExpected - bankFixedRemaining;
+    const headroomBankOnly = endBalanceBankOnly + bankStatus.overdraft;
 
     return {
       refMonth,
@@ -651,12 +659,13 @@ export default function App() {
       maxRecurringSum,
       calDisplayTotal,
       maxDisplayTotal,
+      totalCardsNextMonth,
       totalOutflowMonth,
+      remainingIncomeExpected,
       endBalanceBankOnly,
-      endBalanceAfterCards,
-      headroomAfterCards,
+      headroomBankOnly,
     };
-  }, [transactions, filterMonth, availableMonths, monthlyForecast, creditCommitments, cardOverrides, manualFixedItems, bankStatus]);
+  }, [transactions, filterMonth, availableMonths, monthlyForecast, creditCommitments, cardOverrides, manualFixedItems, bankStatus, income]);
 
   async function saveCardUpcoming(e) {
     e.preventDefault();
@@ -670,6 +679,18 @@ export default function App() {
     );
     setShowCardModal(false);
     notify('סכומי החיוב הקרוב של כאל ומקס עודכנו');
+    loadAll();
+  }
+
+  async function saveExpectedSalaries(e) {
+    e.preventDefault();
+    if (!householdId) return;
+    await supabase.from('budgets').upsert(
+      { household_id: householdId, category: KEY_EXPECTED_SALARIES, monthly_limit: Number(salaryInput) || 0 },
+      { onConflict: 'household_id,category' }
+    );
+    setShowSalaryModal(false);
+    notify('צפי המשכורות החודשי עודכן');
     loadAll();
   }
 
@@ -1277,32 +1298,45 @@ export default function App() {
                 </div>
               </div>
 
-              {/* 4. End of Month Projection */}
+              {/* 4. End of Month Projection (Bank Balance based on Salaries vs Bank Fixed) */}
               <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <div className="flex justify-between items-center mb-1.5">
-                  <span className="text-xs sm:text-sm font-medium text-slate-500">יתרה צפויה (כולל אשראי)</span>
+                  <span className="text-xs sm:text-sm font-medium text-slate-500">יתרה צפויה בבנק (סוף חודש)</span>
                   <Scale className="w-4 h-4 text-sky-600" />
                 </div>
-                <div className={`text-xl sm:text-2xl font-extrabold ${organizedSummary.endBalanceAfterCards >= 0 ? 'text-sky-600' : organizedSummary.headroomAfterCards >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>
-                  {formatNIS(organizedSummary.endBalanceAfterCards)}
+                <div className={`text-xl sm:text-2xl font-extrabold ${organizedSummary.endBalanceBankOnly >= 0 ? 'text-sky-600' : organizedSummary.headroomBankOnly >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>
+                  {formatNIS(organizedSummary.endBalanceBankOnly)}
                 </div>
-                <div className="text-[11px] mt-1">
-                  {organizedSummary.headroomAfterCards >= 0 ? (
-                    <span className="text-slate-500">מרווח מהמסגרת: <strong className="text-indigo-600">{formatNIS(organizedSummary.headroomAfterCards)}</strong></span>
+                <div className="text-[11px] mt-1 flex items-center justify-between gap-1">
+                  {organizedSummary.headroomBankOnly >= 0 ? (
+                    <span className="text-slate-500">מרווח מהמסגרת: <strong className="text-indigo-600">{formatNIS(organizedSummary.headroomBankOnly)}</strong></span>
                   ) : (
-                    <span className="text-rose-600 font-semibold">חריגה צפויה: {formatNIS(Math.abs(organizedSummary.headroomAfterCards))}</span>
+                    <span className="text-rose-600 font-semibold">חריגה מהמסגרת: {formatNIS(Math.abs(organizedSummary.headroomBankOnly))}</span>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSalaryInput(String(cardOverrides.expectedSalaries ?? Math.round(monthlyAverages.avgIncome) ?? ''));
+                      setShowSalaryModal(true);
+                    }}
+                    className="text-indigo-600 font-semibold underline shrink-0"
+                  >
+                    משכורות
+                  </button>
                 </div>
               </div>
             </div>
 
-            {/* Monthly Totals Strip (Income vs Total Expected Outflow) */}
+            {/* Monthly Totals Strip (Salaries vs Bank & Next Month Credit Cards) */}
             <div className="bg-white px-4 py-3 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                <span>הכנסות החודש: <strong className="text-sky-600">{formatNIS(income)}</strong></span>
-                <span>סה״כ יצא + צפוי לרדת החודש: <strong className="text-rose-600">{formatNIS(organizedSummary.totalOutflowMonth)}</strong></span>
+                <span>נכנס החודש: <strong className="text-sky-600">{formatNIS(income)}</strong></span>
+                {organizedSummary.remainingIncomeExpected > 0 && (
+                  <span>עוד צפוי להיכנס: <strong className="text-sky-600">+{formatNIS(organizedSummary.remainingIncomeExpected)}</strong></span>
+                )}
+                <span>חיוב אשראי (כאל + מקס): <strong className="text-amber-600">{formatNIS(organizedSummary.totalCardsNextMonth)}</strong></span>
                 {creditCommitments.futureInstallmentsTotal > 0 && (
-                  <span className="text-slate-500">יתרת תשלומים עתידיים: <strong>{formatNIS(creditCommitments.futureInstallmentsTotal)}</strong></span>
+                  <span className="text-slate-500">יתרת תשלומים: <strong>{formatNIS(creditCommitments.futureInstallmentsTotal)}</strong></span>
                 )}
               </div>
               <button
@@ -1970,6 +2004,25 @@ export default function App() {
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowLoanModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
               <button type="submit" className="bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור הלוואה</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showSalaryModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form onSubmit={saveExpectedSalaries} className="bg-white rounded-2xl max-w-sm w-full p-6 space-y-4 shadow-xl">
+            <h3 className="font-bold text-lg">צפי משכורות והכנסות בחודש</h3>
+            <p className="text-xs text-slate-500">
+              המערכת מחשבת כמה עוד צפוי להיכנס החודש לפי ההפרש בין הסכום שתגדירו כאן לבין מה שכבר נכנס ({formatNIS(income)}). השאירו 0 כדי לזהות אוטומטית מהאקסל.
+            </p>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">סך משכורות והכנסות צפוי לחודש (₪)</label>
+              <input type="number" step="1" value={salaryInput} onChange={(e) => setSalaryInput(e.target.value)} className="w-full border rounded-xl px-3 py-2 text-sm" placeholder="לדוגמה: 16000" />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setShowSalaryModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
+              <button type="submit" className="bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור</button>
             </div>
           </form>
         </div>
