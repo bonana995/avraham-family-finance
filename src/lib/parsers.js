@@ -99,10 +99,18 @@ export async function parseStatementFile(file) {
     let installment_current = null;
     let installment_total = null;
     const note = noteCol >= 0 ? String(row[noteCol] || '') : '';
-    const instMatch = (description + ' ' + note).match(/תשלום\s*(\d+)\s*מתוך\s*(\d+)/);
+    const combinedInst = description + ' ' + note;
+    let instMatch = combinedInst.match(/(?:תשלום\s*)?(\d+)\s*(?:מתוך|מ-|מ)\s*(\d+)/);
+    if (!instMatch && note) {
+      instMatch = note.match(/\b(\d{1,2})\s*\/\s*(\d{1,2})\b/);
+    }
     if (instMatch) {
-      installment_current = parseInt(instMatch[1], 10);
-      installment_total = parseInt(instMatch[2], 10);
+      const cur = parseInt(instMatch[1], 10);
+      const tot = parseInt(instMatch[2], 10);
+      if (cur >= 1 && tot >= cur && tot <= 120) {
+        installment_current = cur;
+        installment_total = tot;
+      }
     }
 
     const balance = balanceCol >= 0 && row[balanceCol] !== '' ? parseNum(row[balanceCol]) : null;

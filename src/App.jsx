@@ -16,6 +16,9 @@ const KEY_BANK_BALANCE = '__BANK_BALANCE__';
 const KEY_OVERDRAFT_LIMIT = '__OVERDRAFT_LIMIT__';
 const KEY_IGNORE_PREFIX = '__IGNORE_COMMITMENT__:';
 const KEY_LOAN_PREFIX = '__LOAN__:';
+const KEY_CAL_UPCOMING = '__CAL_UPCOMING__';
+const KEY_MAX_UPCOMING = '__MAX_UPCOMING__';
+const KEY_FIXED_PREFIX = '__FIXED_ITEM__:';
 const DEFAULT_BANK_LOAN = {
   id: 'loan_bank_20k',
   name: 'הלוואה בנקאית (₪20,000)',
@@ -57,6 +60,11 @@ export default function App() {
   const [showReviewPanel, setShowReviewPanel] = useState(false);
   const [showCommitmentsDetail, setShowCommitmentsDetail] = useState(false);
   const [showLoanModal, setShowLoanModal] = useState(false);
+  const [showCardModal, setShowCardModal] = useState(false);
+  const [cardForm, setCardForm] = useState({ cal: '', max: '' });
+  const [showFixedModal, setShowFixedModal] = useState(false);
+  const [fixedForm, setFixedForm] = useState({ name: '', amount: '', account: 'מזרחי טפחות', day: '10' });
+  const [activeCardDetail, setActiveCardDetail] = useState(null);
   const [loanForm, setLoanForm] = useState({
     id: '', name: '', monthly: '', remainingPrincipal: '', totalPayments: '36', remainingPayments: '', endDate: '', dayOfMonth: '10'
   });
@@ -523,6 +531,174 @@ export default function App() {
       upcomingItems,
     };
   }, [transactions, filterMonth, filterAccount, availableMonths, creditCommitments, expense, income, net, ignoredCommitments, bankStatus]);
+
+  // Manual upcoming Cal / Max overrides (if user enters exact figure from Cal/Max app)
+  const cardOverrides = useMemo(() => {
+    const calRow = budgets.find((b) => b.category === KEY_CAL_UPCOMING);
+    const maxRow = budgets.find((b) => b.category === KEY_MAX_UPCOMING);
+    return {
+      cal: calRow && Number(calRow.monthly_limit) > 0 ? Number(calRow.monthly_limit) : null,
+      max: maxRow && Number(maxRow.monthly_limit) > 0 ? Number(maxRow.monthly_limit) : null,
+    };
+  }, [budgets]);
+
+  // Manual fixed commitments added by user
+  const manualFixedItems = useMemo(() => {
+    const out = [];
+    budgets.forEach((b) => {
+      if (!b.category || !b.category.startsWith(KEY_FIXED_PREFIX)) return;
+      try {
+        const parsed = JSON.parse(b.category.slice(KEY_FIXED_PREFIX.length));
+        out.push({ ...parsed, dbCategory: b.category });
+      } catch {}
+    });
+    return out;
+  }, [budgets]);
+
+  // Organized view of Bank Fixed, Cal, Max, and End-of-Month Cashflow
+  const organizedSummary = useMemo(() => {
+    const refMonth = filterMonth !== 'all' ? filterMonth : (availableMonths[0] || new Date().toISOString().slice(0, 7));
+    const inMonth = (t) => !t.is_internal && (t.tx_date || '').startsWith(refMonth);
+
+    // 1. Bank fixed items (paid this month + expected from history + manual bank fixed)
+    const monthBankExp = transactions.filter((t) => inMonth(t) && t.account === 'מזרחי טפחות' && t.tx_type === 'expense');
+    const paidBankDescs = new Set(monthBankExp.map((t) => (t.description || '').trim()));
+
+    const bankFixedItems = [];
+    monthBankExp.forEach((t) => {
+      const name = (t.description || '').trim();
+      const isCarOrLoan = /ליסינג|הלוואה|פרעון|פירעון|משכנתא|מימון/i.test(name);
+      if (FIXED_CATEGORIES.has(t.category) || isCarOrLoan) {
+        bankFixedItems.push({
+          name,
+          amount: Number(t.amount),
+          paid: true,
+          date: t.tx_date,
+          category: t.category,
+        });
+      }
+    });
+    monthlyForecast.upcomingItems
+      .filter((x) => x.source.includes('בנק'))
+      .forEach((x) => {
+        bankFixedItems.push({
+          name: x.rawName || x.name,
+          amount: x.amount,
+          paid: false,
+          date: null,
+          category: x.category,
+        });
+      });
+    manualFixedItems
+      .filter((m) => m.account === 'מזרחי טפחות' && !paidBankDescs.has(m.name))
+      .forEach((m) => {
+        bankFixedItems.push({
+          name: m.name,
+          amount: Number(m.amount),
+          paid: false,
+          date: m.day ? `כל ${m.day} לחודש` : null,
+          category: 'קבוע ידני',
+          dbCategory: m.dbCategory,
+        });
+      });
+
+    const bankVariablePaid = monthBankExp
+      .filter((t) => !FIXED_CATEGORIES.has(t.category) && !/ליסינג|הלוואה|פרעון|פירעון|משכנתא|מימון/i.test(t.description || ''))
+      .reduce((s, t) => s + Number(t.amount), 0);
+
+    const bankFixedPaid = bankFixedItems.filter((i) => i.paid).reduce((s, i) => s + i.amount, 0);
+    const bankFixedRemaining = bankFixedItems.filter((i) => !i.paid).reduce((s, i) => s + i.amount, 0);
+    const bankFixedTotal = bankFixedPaid + bankFixedRemaining;
+
+    // 2. Cal & Max monthly charges
+    const calTx = transactions.filter((t) => inMonth(t) && t.account === 'כאל' && t.tx_type === 'expense');
+    const maxTx = transactions.filter((t) => inMonth(t) && t.account === 'מקס' && t.tx_type === 'expense');
+    const calFileTotal = calTx.reduce((s, t) => s + Number(t.amount), 0);
+    const maxFileTotal = maxTx.reduce((s, t) => s + Number(t.amount), 0);
+
+    const calRecurring = creditCommitments.recurringList.filter((r) => r.account === 'כאל');
+    const maxRecurring = creditCommitments.recurringList.filter((r) => r.account === 'מקס');
+    const calManualFixed = manualFixedItems.filter((m) => m.account === 'כאל');
+    const maxManualFixed = manualFixedItems.filter((m) => m.account === 'מקס');
+
+    const calRecurringSum = calRecurring.reduce((s, r) => s + r.amount, 0) + calManualFixed.reduce((s, r) => s + Number(r.amount), 0);
+    const maxRecurringSum = maxRecurring.reduce((s, r) => s + r.amount, 0) + maxManualFixed.reduce((s, r) => s + Number(r.amount), 0);
+
+    const calDisplayTotal = cardOverrides.cal !== null ? cardOverrides.cal : (calFileTotal || calRecurringSum);
+    const maxDisplayTotal = cardOverrides.max !== null ? cardOverrides.max : (maxFileTotal || maxRecurringSum);
+
+    const totalOutflowMonth = bankFixedTotal + bankVariablePaid + calDisplayTotal + maxDisplayTotal;
+    const endBalanceBankOnly = bankStatus.balance + monthlyForecast.upcomingIncome - bankFixedRemaining;
+    const endBalanceAfterCards = endBalanceBankOnly - calDisplayTotal - maxDisplayTotal;
+    const headroomAfterCards = endBalanceAfterCards + bankStatus.overdraft;
+
+    return {
+      refMonth,
+      bankFixedItems,
+      bankFixedPaid,
+      bankFixedRemaining,
+      bankFixedTotal,
+      bankVariablePaid,
+      calTx,
+      maxTx,
+      calFileTotal,
+      maxFileTotal,
+      calRecurring,
+      maxRecurring,
+      calManualFixed,
+      maxManualFixed,
+      calRecurringSum,
+      maxRecurringSum,
+      calDisplayTotal,
+      maxDisplayTotal,
+      totalOutflowMonth,
+      endBalanceBankOnly,
+      endBalanceAfterCards,
+      headroomAfterCards,
+    };
+  }, [transactions, filterMonth, availableMonths, monthlyForecast, creditCommitments, cardOverrides, manualFixedItems, bankStatus]);
+
+  async function saveCardUpcoming(e) {
+    e.preventDefault();
+    if (!householdId) return;
+    await supabase.from('budgets').upsert(
+      [
+        { household_id: householdId, category: KEY_CAL_UPCOMING, monthly_limit: Number(cardForm.cal) || 0 },
+        { household_id: householdId, category: KEY_MAX_UPCOMING, monthly_limit: Number(cardForm.max) || 0 },
+      ],
+      { onConflict: 'household_id,category' }
+    );
+    setShowCardModal(false);
+    notify('סכומי החיוב הקרוב של כאל ומקס עודכנו');
+    loadAll();
+  }
+
+  async function saveManualFixed(e) {
+    e.preventDefault();
+    if (!householdId) return;
+    const payload = {
+      id: 'fx_' + Date.now(),
+      name: fixedForm.name.trim(),
+      amount: Number(fixedForm.amount) || 0,
+      account: fixedForm.account,
+      day: fixedForm.day,
+    };
+    await supabase.from('budgets').upsert(
+      { household_id: householdId, category: KEY_FIXED_PREFIX + JSON.stringify(payload), monthly_limit: payload.amount },
+      { onConflict: 'household_id,category' }
+    );
+    setShowFixedModal(false);
+    setFixedForm({ name: '', amount: '', account: 'מזרחי טפחות', day: '10' });
+    notify('ההורדה הקבועה נשמרה');
+    loadAll();
+  }
+
+  async function deleteManualFixed(dbCategory) {
+    if (!householdId || !dbCategory) return;
+    await supabase.from('budgets').delete().eq('household_id', householdId).eq('category', dbCategory);
+    notify('ההורדה הקבועה הוסרה');
+    loadAll();
+  }
 
   const monthlyAverages = useMemo(() => {
     const activeMonths = availableMonths.length || 1;
@@ -1032,197 +1208,197 @@ export default function App() {
               </div>
             </div>
 
-            {/* MOBILE-FIRST COMPACT SUMMARY (Shown on Phone, Clean 3-column strip) */}
-            <div className="md:hidden bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
-              <div className="grid grid-cols-3 gap-2 text-center divide-x divide-x-reverse divide-slate-100">
-                <div>
-                  <div className="text-[11px] text-slate-500">הכנסות</div>
-                  <div className="text-base font-extrabold text-sky-600">{formatNIS(income)}</div>
-                </div>
-                <div>
-                  <div className="text-[11px] text-slate-500">הוצאות</div>
-                  <div className="text-base font-extrabold text-rose-600">{formatNIS(expense)}</div>
-                </div>
-                <div>
-                  <div className="text-[11px] text-slate-500">יתרה צפויה</div>
-                  <div className={`text-base font-extrabold ${monthlyForecast.projectedEndBalance >= 0 ? 'text-sky-600' : monthlyForecast.projectedHeadroom >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>
-                    {formatNIS(monthlyForecast.projectedEndBalance)}
-                  </div>
-                </div>
-              </div>
-              {monthlyForecast.hasUpcoming && (
-                <div
-                  onClick={() => setShowForecastDetail((v) => !v)}
-                  className="pt-2 border-t border-slate-100 flex justify-between items-center text-xs bg-indigo-50/70 -mx-1 px-2.5 py-2 rounded-xl cursor-pointer"
-                >
-                  <span className="text-indigo-900">
-                    צפי הוצאות החודש: <strong>~{formatNIS(monthlyForecast.projectedExpense)}</strong>
-                  </span>
-                  <span className={`font-bold ${monthlyForecast.projectedHeadroom >= 0 ? 'text-indigo-700' : 'text-rose-600'}`}>
-                    {monthlyForecast.projectedHeadroom >= 0
-                      ? `מרווח צפוי: ${formatNIS(monthlyForecast.projectedHeadroom)}`
-                      : `חריגה צפויה: ${formatNIS(Math.abs(monthlyForecast.projectedHeadroom))}`}
-                  </span>
-                </div>
-              )}
+            {/* CRYSTAL-CLEAR 4 CARDS (Mobile & Desktop): Bank Fixed, Cal, Max, End-of-Month Summary */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+              {/* 1. Bank Fixed Debits */}
               <div
-                onClick={() => setShowCommitmentsDetail((v) => !v)}
-                className="pt-2 border-t border-slate-100 flex justify-between items-center text-xs text-slate-600 cursor-pointer hover:bg-slate-50 -mx-1 px-2 py-1.5 rounded-xl transition"
+                onClick={() => setActiveCardDetail((v) => (v === 'bank' ? null : 'bank'))}
+                className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm cursor-pointer hover:border-indigo-300 transition"
               >
-                <div className="flex flex-wrap gap-x-3 gap-y-0.5">
-                  <span>תשלומים עתידיים פתוחים: <strong>{formatNIS(creditCommitments.futureInstallmentsTotal)}</strong></span>
-                  <span>קבועים באשראי: <strong>{formatNIS(creditCommitments.recurringMonthlyTotal)}</strong></span>
+                <div className="flex justify-between items-center mb-1.5">
+                  <span className="text-xs sm:text-sm font-medium text-slate-500">קבועות בבנק</span>
+                  <Landmark className="w-4 h-4 text-slate-700" />
                 </div>
-                <span className="text-indigo-600 font-semibold shrink-0">{showCommitmentsDetail ? 'הסתר' : 'פירוט'}</span>
+                <div className="text-xl sm:text-2xl font-extrabold text-slate-900">{formatNIS(organizedSummary.bankFixedTotal)}</div>
+                <div className="text-[11px] text-slate-500 mt-1">
+                  ירד: {formatNIS(organizedSummary.bankFixedPaid)} · <strong className="text-rose-600">עוד יירד: {formatNIS(organizedSummary.bankFixedRemaining)}</strong>
+                </div>
               </div>
-            </div>
 
-            {/* DESKTOP KPI GRID (Hidden on Phone for uncluttered mobile view) */}
-            <div className="hidden md:grid grid-cols-4 gap-4">
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-                <div className="flex justify-between mb-2">
-                  <span className="text-sm text-slate-500">הכנסות</span>
-                  <ArrowDownLeft className="w-5 h-5 text-sky-600" />
-                </div>
-                <div className="text-2xl font-extrabold text-sky-600">{formatNIS(income)}</div>
-                <div className="text-[11px] text-slate-400 mt-1">ממוצע חודשי: {formatNIS(monthlyAverages.avgIncome)}</div>
-              </div>
+              {/* 2. Cal (כאל) */}
               <div
-                onClick={() => monthlyForecast.hasUpcoming && setShowForecastDetail((v) => !v)}
-                className={`bg-white p-5 rounded-2xl border border-slate-200 shadow-sm ${monthlyForecast.hasUpcoming ? 'cursor-pointer hover:border-indigo-300 transition' : ''}`}
+                onClick={() => setActiveCardDetail((v) => (v === 'כאל' ? null : 'כאל'))}
+                className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm cursor-pointer hover:border-indigo-300 transition"
               >
-                <div className="flex justify-between mb-2">
-                  <span className="text-sm text-slate-500">הוצאות</span>
-                  <ArrowUpRight className="w-5 h-5 text-rose-600" />
+                <div className="flex justify-between items-center mb-1.5">
+                  <span className="text-xs sm:text-sm font-medium text-slate-500">חיוב כאל</span>
+                  <CreditCard className="w-4 h-4 text-indigo-600" />
                 </div>
-                <div className="text-2xl font-extrabold text-rose-600">{formatNIS(expense)}</div>
-                {monthlyForecast.hasUpcoming ? (
-                  <div className="text-[11px] text-indigo-700 font-semibold mt-1 flex items-center justify-between">
-                    <span>צפי החודש (כולל קבועות ותש׳): ~{formatNIS(monthlyForecast.projectedExpense)}</span>
-                    <span className="underline">{showForecastDetail ? 'הסתר' : 'פירוט'}</span>
-                  </div>
-                ) : (
-                  <div className="text-[11px] text-slate-400 mt-1">קבועות: {formatNIS(fixedExpense)} · משתנות: {formatNIS(variableExpense)}</div>
-                )}
+                <div className="text-xl sm:text-2xl font-extrabold text-indigo-600">{formatNIS(organizedSummary.calDisplayTotal)}</div>
+                <div className="text-[11px] text-slate-500 mt-1 flex items-center justify-between gap-1">
+                  <span>{cardOverrides.cal !== null ? 'הוזן ידנית' : `${organizedSummary.calTx.length} עסקאות`} · קבועים: {formatNIS(organizedSummary.calRecurringSum)}</span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setCardForm({ cal: String(cardOverrides.cal ?? organizedSummary.calFileTotal ?? ''), max: String(cardOverrides.max ?? organizedSummary.maxFileTotal ?? '') });
+                      setShowCardModal(true);
+                    }}
+                    className="text-indigo-600 font-semibold underline shrink-0"
+                  >
+                    עדכן
+                  </button>
+                </div>
               </div>
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-                <div className="flex justify-between mb-2">
-                  <span className="text-sm text-slate-500">יתרה צפויה בסוף החודש</span>
-                  <Scale className="w-5 h-5 text-indigo-600" />
+
+              {/* 3. Max (מקס) */}
+              <div
+                onClick={() => setActiveCardDetail((v) => (v === 'מקס' ? null : 'מקס'))}
+                className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm cursor-pointer hover:border-indigo-300 transition"
+              >
+                <div className="flex justify-between items-center mb-1.5">
+                  <span className="text-xs sm:text-sm font-medium text-slate-500">חיוב מקס</span>
+                  <CreditCard className="w-4 h-4 text-amber-600" />
                 </div>
-                <div className={`text-2xl font-extrabold ${monthlyForecast.projectedEndBalance >= 0 ? 'text-sky-600' : monthlyForecast.projectedHeadroom >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>
-                  {formatNIS(monthlyForecast.projectedEndBalance)}
+                <div className="text-xl sm:text-2xl font-extrabold text-amber-600">{formatNIS(organizedSummary.maxDisplayTotal)}</div>
+                <div className="text-[11px] text-slate-500 mt-1 flex items-center justify-between gap-1">
+                  <span>{cardOverrides.max !== null ? 'הוזן ידנית' : `${organizedSummary.maxTx.length} עסקאות`} · קבועים: {formatNIS(organizedSummary.maxRecurringSum)}</span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setCardForm({ cal: String(cardOverrides.cal ?? organizedSummary.calFileTotal ?? ''), max: String(cardOverrides.max ?? organizedSummary.maxFileTotal ?? '') });
+                      setShowCardModal(true);
+                    }}
+                    className="text-indigo-600 font-semibold underline shrink-0"
+                  >
+                    עדכן
+                  </button>
+                </div>
+              </div>
+
+              {/* 4. End of Month Projection */}
+              <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm">
+                <div className="flex justify-between items-center mb-1.5">
+                  <span className="text-xs sm:text-sm font-medium text-slate-500">יתרה צפויה (כולל אשראי)</span>
+                  <Scale className="w-4 h-4 text-sky-600" />
+                </div>
+                <div className={`text-xl sm:text-2xl font-extrabold ${organizedSummary.endBalanceAfterCards >= 0 ? 'text-sky-600' : organizedSummary.headroomAfterCards >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>
+                  {formatNIS(organizedSummary.endBalanceAfterCards)}
                 </div>
                 <div className="text-[11px] mt-1">
-                  {monthlyForecast.projectedHeadroom >= 0 ? (
-                    <span className="text-slate-500">
-                      בתוך המסגרת · מרווח פנוי: <strong className="text-indigo-600">{formatNIS(monthlyForecast.projectedHeadroom)}</strong>
-                    </span>
+                  {organizedSummary.headroomAfterCards >= 0 ? (
+                    <span className="text-slate-500">מרווח מהמסגרת: <strong className="text-indigo-600">{formatNIS(organizedSummary.headroomAfterCards)}</strong></span>
                   ) : (
-                    <span className="text-rose-600 font-semibold">
-                      זהירות: חריגה צפויה מהמסגרת ב־{formatNIS(Math.abs(monthlyForecast.projectedHeadroom))}
-                    </span>
+                    <span className="text-rose-600 font-semibold">חריגה צפויה: {formatNIS(Math.abs(organizedSummary.headroomAfterCards))}</span>
                   )}
                 </div>
               </div>
-              <div
-                onClick={() => setShowCommitmentsDetail((v) => !v)}
-                className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm cursor-pointer hover:border-indigo-300 transition"
-                title="לחץ לפירוט התשלומים והחיובים הקבועים"
-              >
-                <div className="flex justify-between mb-2">
-                  <span className="text-sm text-slate-500">התחייבויות באשראי</span>
-                  <CreditCard className="w-5 h-5 text-amber-600" />
-                </div>
-                <div className="text-2xl font-extrabold">{formatNIS(creditCommitments.futureInstallmentsTotal)}</div>
-                <div className="text-[11px] text-slate-400 mt-1 flex items-center justify-between gap-1">
-                  <span>
-                    יתרת תשלומים ({creditCommitments.activeInstallmentsCount}) · קבועים: {formatNIS(creditCommitments.recurringMonthlyTotal)}/חודש
-                  </span>
-                  <span className="text-indigo-600 font-semibold shrink-0">{showCommitmentsDetail ? 'הסתר' : 'פירוט'}</span>
-                </div>
-              </div>
             </div>
 
-            {showForecastDetail && monthlyForecast.hasUpcoming && (
+            {/* Monthly Totals Strip (Income vs Total Expected Outflow) */}
+            <div className="bg-white px-4 py-3 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span>הכנסות החודש: <strong className="text-sky-600">{formatNIS(income)}</strong></span>
+                <span>סה״כ יצא + צפוי לרדת החודש: <strong className="text-rose-600">{formatNIS(organizedSummary.totalOutflowMonth)}</strong></span>
+                {creditCommitments.futureInstallmentsTotal > 0 && (
+                  <span className="text-slate-500">יתרת תשלומים עתידיים: <strong>{formatNIS(creditCommitments.futureInstallmentsTotal)}</strong></span>
+                )}
+              </div>
+              <button
+                onClick={() => setShowFixedModal(true)}
+                className="text-xs font-semibold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-1.5 rounded-xl flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                הוסף הורדה קבועה
+              </button>
+            </div>
+
+            {/* Expandable Detail when clicking Bank Fixed / Cal / Max */}
+            {activeCardDetail && (
               <div className="bg-white p-5 rounded-2xl border border-indigo-200 shadow-sm space-y-3">
                 <div className="flex items-center justify-between">
-                  <div>
-                    <h3 className="font-bold text-sm text-slate-900">צפי הוצאות שטרם ירדו החודש ({filterMonth})</h3>
-                    <p className="text-xs text-slate-500">בפועל עד כה ({formatNIS(expense)}) + צפי התחייבויות שזוהו מחודשים קודמים ({formatNIS(monthlyForecast.upcomingTotal)}) = ~{formatNIS(monthlyForecast.projectedExpense)}</p>
-                  </div>
-                  <button onClick={() => setShowForecastDetail(false)} className="text-xs text-slate-500 hover:text-slate-800">סגור</button>
+                  <h3 className="font-bold text-sm text-slate-900">
+                    {activeCardDetail === 'bank' && `פירוט הורדות קבועות בבנק (${organizedSummary.refMonth})`}
+                    {activeCardDetail === 'כאל' && `פירוט חיובי כאל (${organizedSummary.refMonth})`}
+                    {activeCardDetail === 'מקס' && `פירוט חיובי מקס (${organizedSummary.refMonth})`}
+                  </h3>
+                  <button onClick={() => setActiveCardDetail(null)} className="text-xs text-slate-500 hover:text-slate-800">סגור</button>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-60 overflow-y-auto">
-                  {monthlyForecast.upcomingItems.map((item, idx) => (
-                    <div key={idx} className="flex justify-between items-center gap-2 text-xs bg-slate-50 px-3 py-2 rounded-xl border border-slate-100">
-                      <div className="truncate flex-1">
-                        <div className="font-medium text-slate-800 truncate">{item.name}</div>
-                        <div className="text-[10px] text-slate-400">{item.source} · {item.category}</div>
-                      </div>
-                      <span className="font-bold text-rose-600 shrink-0">{formatNIS(item.amount)}</span>
-                      <button
-                        onClick={() => toggleIgnoreCommitment(item.rawName || item.name)}
-                        title="הסר מהצפי (חד-פעמי / לא רלוונטי)"
-                        className="text-slate-400 hover:text-rose-600 p-1 shrink-0"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
 
-            {showCommitmentsDetail && (
-              <div className="bg-white p-5 rounded-2xl border border-indigo-200 shadow-sm space-y-4">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-bold text-sm text-slate-900">פירוט התחייבויות באשראי (תשלומים פתוחים + קבועים ללא מסגרת)</h3>
-                  <button onClick={() => setShowCommitmentsDetail(false)} className="text-xs text-slate-500 hover:text-slate-800">סגור</button>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <div className="text-xs font-semibold text-slate-600 mb-2">
-                      תשלומים עתידיים פתוחים ({creditCommitments.activeInstallmentsCount}) — סה״כ {formatNIS(creditCommitments.futureInstallmentsTotal)}
-                    </div>
-                    {creditCommitments.installmentsList.length === 0 ? (
-                      <p className="text-xs text-slate-400">אין תשלומים עתידיים פתוחים</p>
-                    ) : (
-                      <div className="space-y-1.5 max-h-48 overflow-y-auto">
-                        {creditCommitments.installmentsList.map((item) => (
-                          <div key={item.id} className="flex justify-between items-center gap-2 text-xs bg-slate-50 px-3 py-2 rounded-xl">
-                            <span className="truncate flex-1 font-medium">{item.description} ({item.remainingCount} תש׳ נותרו)</span>
-                            <span className="font-bold text-slate-800 shrink-0">{formatNIS(item.remainingTotal)}</span>
-                            <button
-                              onClick={() => toggleIgnoreCommitment(item.description)}
-                              title="הסר מהתחייבויות"
-                              className="text-slate-400 hover:text-rose-600 p-1 shrink-0"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
+                {activeCardDetail === 'bank' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {organizedSummary.bankFixedItems.length === 0 ? (
+                      <p className="text-xs text-slate-400">לא זוהו הורדות קבועות בבנק</p>
+                    ) : organizedSummary.bankFixedItems.map((item, idx) => (
+                      <div key={idx} className="flex justify-between items-center gap-2 text-xs bg-slate-50 px-3 py-2 rounded-xl border border-slate-100">
+                        <div className="truncate flex-1">
+                          <div className="font-medium text-slate-800 truncate">{item.name}</div>
+                          <div className={`text-[10px] ${item.paid ? 'text-sky-600 font-semibold' : 'text-amber-600 font-semibold'}`}>
+                            {item.paid ? `ירד ב-${item.date}` : 'צפוי לרדת החודש'}
                           </div>
-                        ))}
+                        </div>
+                        <span className="font-bold text-rose-600 shrink-0">{formatNIS(item.amount)}</span>
+                        <button
+                          onClick={() => item.dbCategory ? deleteManualFixed(item.dbCategory) : toggleIgnoreCommitment(item.name)}
+                          title="הסר מהרשימה"
+                          className="text-slate-400 hover:text-rose-600 p-1"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
                       </div>
-                    )}
+                    ))}
                   </div>
-                  <div>
-                    <div className="text-xs font-semibold text-slate-600 mb-2">
-                      קבועים ללא מסגרת ({creditCommitments.recurringCount}) — {formatNIS(creditCommitments.recurringMonthlyTotal)}/חודש
-                    </div>
-                    {creditCommitments.recurringList.length === 0 ? (
-                      <p className="text-xs text-slate-400">לא זוהו מנויים או הו״ק קבועות באשראי</p>
-                    ) : (
-                      <div className="space-y-1.5 max-h-48 overflow-y-auto">
-                        {creditCommitments.recurringList.map((item, idx) => (
-                          <div key={idx} className="flex justify-between items-center text-xs bg-slate-50 px-3 py-2 rounded-xl">
-                            <span className="truncate max-w-[65%] font-medium">{item.name} · <span className="text-slate-400">{item.category}</span></span>
-                            <span className="font-bold text-slate-800">{formatNIS(item.amount)}/חודש</span>
+                )}
+
+                {(activeCardDetail === 'כאל' || activeCardDetail === 'מקס') && (() => {
+                  const isCal = activeCardDetail === 'כאל';
+                  const list = isCal ? organizedSummary.calTx : organizedSummary.maxTx;
+                  const recs = isCal ? organizedSummary.calRecurring : organizedSummary.maxRecurring;
+                  const manuals = isCal ? organizedSummary.calManualFixed : organizedSummary.maxManualFixed;
+                  return (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap gap-2 text-xs">
+                        <span className="bg-slate-100 px-2.5 py-1 rounded-lg">קבועים שזוהו: <strong>{formatNIS(isCal ? organizedSummary.calRecurringSum : organizedSummary.maxRecurringSum)}</strong></span>
+                        <span className="bg-slate-100 px-2.5 py-1 rounded-lg">סך קובץ האקסל לחודש: <strong>{formatNIS(isCal ? organizedSummary.calFileTotal : organizedSummary.maxFileTotal)}</strong></span>
+                      </div>
+                      {(recs.length > 0 || manuals.length > 0) && (
+                        <div>
+                          <div className="text-xs font-semibold text-slate-600 mb-1.5">חיובים קבועים בכרטיס:</div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                            {recs.map((r, idx) => (
+                              <div key={idx} className="flex justify-between items-center gap-2 text-xs bg-indigo-50/60 px-3 py-2 rounded-xl">
+                                <span className="truncate font-medium">{r.name}</span>
+                                <span className="font-bold">{formatNIS(r.amount)}</span>
+                                <button onClick={() => toggleIgnoreCommitment(r.name)} className="text-slate-400 hover:text-rose-600"><X className="w-3.5 h-3.5" /></button>
+                              </div>
+                            ))}
+                            {manuals.map((m, idx) => (
+                              <div key={'m' + idx} className="flex justify-between items-center gap-2 text-xs bg-indigo-50/60 px-3 py-2 rounded-xl">
+                                <span className="truncate font-medium">{m.name}</span>
+                                <span className="font-bold">{formatNIS(m.amount)}</span>
+                                <button onClick={() => deleteManualFixed(m.dbCategory)} className="text-slate-400 hover:text-rose-600"><X className="w-3.5 h-3.5" /></button>
+                              </div>
+                            ))}
                           </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
+                        </div>
+                      )}
+                      {list.length > 0 && (
+                        <div>
+                          <div className="text-xs font-semibold text-slate-600 mb-1.5">עסקאות החודש מהקובץ ({list.length}):</div>
+                          <div className="max-h-48 overflow-y-auto space-y-1">
+                            {list.slice(0, 20).map((t) => (
+                              <div key={t.id} className="flex justify-between text-xs bg-slate-50 px-3 py-1.5 rounded-lg">
+                                <span className="truncate max-w-[65%]">{t.tx_date} · {t.description}</span>
+                                <span className="font-bold">{formatNIS(t.amount)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -1794,6 +1970,62 @@ export default function App() {
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowLoanModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
               <button type="submit" className="bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור הלוואה</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showCardModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form onSubmit={saveCardUpcoming} className="bg-white rounded-2xl max-w-sm w-full p-6 space-y-4 shadow-xl">
+            <h3 className="font-bold text-lg">עדכון חיוב קרוב (כאל ומקס)</h3>
+            <p className="text-xs text-slate-500">אם באפליקציה של כאל או מקס מופיע סכום חיוב קרוב עדכני יותר מהאקסל, אפשר להזין אותו כאן (השאירו 0 כדי להשתמש בחישוב האוטומטי מהאקסל).</p>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">חיוב קרוב בכאל (₪)</label>
+              <input type="number" step="1" value={cardForm.cal} onChange={(e) => setCardForm({ ...cardForm, cal: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" placeholder="לדוגמה: 5900" />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">חיוב קרוב במקס (₪)</label>
+              <input type="number" step="1" value={cardForm.max} onChange={(e) => setCardForm({ ...cardForm, max: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" placeholder="0 לחישוב אוטומטי" />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setShowCardModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
+              <button type="submit" className="bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showFixedModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form onSubmit={saveManualFixed} className="bg-white rounded-2xl max-w-sm w-full p-6 space-y-3 shadow-xl">
+            <h3 className="font-bold text-lg">הוספת הורדה קבועה</h3>
+            <p className="text-xs text-slate-500">רשמו כאן הורדה קבועה בבנק או באשראי כדי שתופיע תמיד ברשימה ובחישוב סוף החודש בלי לנחש.</p>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">תיאור (למשל: ליסינג / גן / נטפליקס)</label>
+              <input type="text" required value={fixedForm.name} onChange={(e) => setFixedForm({ ...fixedForm, name: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">סכום חודשי (₪)</label>
+                <input type="number" step="1" required value={fixedForm.amount} onChange={(e) => setFixedForm({ ...fixedForm, amount: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">יום בחודש</label>
+                <input type="number" min="1" max="31" value={fixedForm.day} onChange={(e) => setFixedForm({ ...fixedForm, day: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">מאיפה יורד?</label>
+              <select value={fixedForm.account} onChange={(e) => setFixedForm({ ...fixedForm, account: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm">
+                <option value="מזרחי טפחות">בנק מזרחי טפחות</option>
+                <option value="כאל">כרטיס כאל</option>
+                <option value="מקס">כרטיס מקס</option>
+              </select>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setShowFixedModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
+              <button type="submit" className="bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור</button>
             </div>
           </form>
         </div>
