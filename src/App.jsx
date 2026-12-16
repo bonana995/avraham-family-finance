@@ -32,6 +32,34 @@ const DEFAULT_BANK_LOAN = {
   dayOfMonth: 10,
   isDefault: true,
 };
+
+const DEFAULT_MONTHLY_SALARIES = 15812; // עיריית ירושלים (~5,166) + אפי קפיטל (~10,646)
+const DEFAULT_CHILD_ALLOWANCE = 437;   // קצבת ילדים ב-20 לחודש
+
+const CONFIRMED_BANK_FIXED = [
+  { name: 'ניוד-ליסינג בע"מ (רכב)', match: /ליסינג/i, amount: 1687, day: 10, category: 'רכב ותחבורה' },
+  { name: 'הלוואה- פרעון', match: /הלוואה.*פרעון|פרעון/i, amount: 661.22, day: 10, category: 'הלוואות ומימון' },
+  { name: 'עירית ירושלים-מיסים (ארנונה)', match: /עירית ירושלים-מיסים|ארנונה/i, amount: 393, day: 10, category: 'דיור וחשבונות' },
+  { name: 'ניוד-מפעל הפיס', match: /מפעל הפיס/i, amount: 60, day: 1, category: 'מסעדות ובילויים' },
+  { name: 'עמלת ערוץ ישיר', match: /עמלת פעולה|ערוץ ישיר/i, amount: 16, day: 1, category: 'עמלות ובנק' },
+];
+
+const CONFIRMED_CAL_FIXED = [
+  { name: 'לביא (חינוך)', match: /לביא/i, amount: 930 },
+  { name: 'הראל ביטוח רכב', match: /הראל ביטוח רכב/i, amount: 305 },
+  { name: 'שירותי בריאות כללית הו"ק', match: /כללית הו"ק|שרותי בריאות כללית/i, amount: 277 },
+  { name: 'מרום הו"ק', match: /מרום/i, amount: 200 },
+  { name: 'בזק הו"ק', match: /בזק/i, amount: 139 },
+  { name: 'YES', match: /^yes\b|\byes\b/i, amount: 119 },
+  { name: 'סלקום', match: /סלקום/i, amount: 70 },
+  { name: 'Disney Plus', match: /disney/i, amount: 50 },
+  { name: 'APPLE.COM/BILL', match: /apple\.com/i, amount: 52 },
+  { name: 'פנגו חשבונית חודשית', match: /פנגו/i, amount: 40 },
+  { name: 'סעוד הראל - כללית', match: /סעוד הראל/i, amount: 36 },
+  { name: 'Prime Video', match: /prime video/i, amount: 18 },
+  { name: 'דמי כרטיס בנק מזרחי', match: /דמי כרטיס/i, amount: 18 },
+  { name: 'Google One', match: /google\s*\*?\s*one/i, amount: 12 },
+];
 const ONE_TIME_OR_CASH_RE = /(כספומט|כספ\.|בנק-קט|בנקט|משיכת מזומן|העברה באינטרנט|העברה בנקאית|^העברה\b|ביט|פייבוקס|paybox)/i;
 
 function formatNIS(num) {
@@ -572,112 +600,151 @@ export default function App() {
     return out;
   }, [budgets]);
 
-  // Organized view of Bank Fixed, Cal, Max, and End-of-Month Cashflow
+  // Organized 10th-of-the-Month Cycle View (Bank Today -> Salaries -> 10th Debits (Bank + Cal + Max) -> Balance After 10th)
   const organizedSummary = useMemo(() => {
     const refMonth = filterMonth !== 'all' ? filterMonth : (availableMonths[0] || new Date().toISOString().slice(0, 7));
     const inMonth = (t) => !t.is_internal && (t.tx_date || '').startsWith(refMonth);
 
-    // 1. Bank fixed items (paid this month + expected from history + manual bank fixed)
+    // 1. Bank Fixed Items for the cycle (using confirmed schedule + uploaded month check)
     const monthBankExp = transactions.filter((t) => inMonth(t) && t.account === 'מזרחי טפחות' && t.tx_type === 'expense');
-    const paidBankDescs = new Set(monthBankExp.map((t) => (t.description || '').trim()));
+    const monthBankInc = transactions.filter((t) => inMonth(t) && t.account === 'מזרחי טפחות' && t.tx_type === 'income');
 
-    const bankFixedItems = [];
-    monthBankExp.forEach((t) => {
-      const name = (t.description || '').trim();
-      const isCarOrLoan = /ליסינג|הלוואה|פרעון|פירעון|משכנתא|מימון/i.test(name);
-      if (FIXED_CATEGORIES.has(t.category) || isCarOrLoan) {
-        bankFixedItems.push({
-          name,
-          amount: Number(t.amount),
-          paid: true,
-          date: t.tx_date,
-          category: t.category,
-        });
-      }
-    });
-    monthlyForecast.upcomingItems
-      .filter((x) => x.source.includes('בנק'))
-      .forEach((x) => {
-        bankFixedItems.push({
-          name: x.rawName || x.name,
-          amount: x.amount,
-          paid: false,
-          date: null,
-          category: x.category,
-        });
+    const bankFixedItems = CONFIRMED_BANK_FIXED
+      .filter((c) => !ignoredCommitments.has(c.name))
+      .map((c) => {
+        const hit = monthBankExp.find((t) => c.match.test(t.description || ''));
+        return {
+          name: c.name,
+          amount: hit ? Number(hit.amount) : c.amount,
+          paidThisMonth: Boolean(hit),
+          day: c.day,
+          date: hit ? hit.tx_date : `כל ${c.day} לחודש`,
+          category: c.category,
+        };
       });
+
     manualFixedItems
-      .filter((m) => m.account === 'מזרחי טפחות' && !paidBankDescs.has(m.name))
+      .filter((m) => m.account === 'מזרחי טפחות')
       .forEach((m) => {
+        const hit = monthBankExp.find((t) => (t.description || '').includes(m.name));
         bankFixedItems.push({
           name: m.name,
-          amount: Number(m.amount),
-          paid: false,
-          date: m.day ? `כל ${m.day} לחודש` : null,
+          amount: hit ? Number(hit.amount) : Number(m.amount),
+          paidThisMonth: Boolean(hit),
+          day: Number(m.day) || 10,
+          date: hit ? hit.tx_date : (m.day ? `כל ${m.day} לחודש` : 'קבוע ידני'),
           category: 'קבוע ידני',
           dbCategory: m.dbCategory,
         });
       });
 
-    const bankVariablePaid = monthBankExp
-      .filter((t) => !FIXED_CATEGORIES.has(t.category) && !/ליסינג|הלוואה|פרעון|פירעון|משכנתא|מימון/i.test(t.description || ''))
-      .reduce((s, t) => s + Number(t.amount), 0);
+    // For the upcoming 10th cycle: all 10th-of-month bank debits + 1st-of-month bank debits
+    const bankFixedTotal = bankFixedItems.reduce((s, i) => s + i.amount, 0);
+    const bankFixedPaid = bankFixedItems.filter((i) => i.paidThisMonth).reduce((s, i) => s + i.amount, 0);
+    const bankFixedNextCycle = bankFixedItems.reduce((s, i) => s + i.amount, 0);
 
-    const bankFixedPaid = bankFixedItems.filter((i) => i.paid).reduce((s, i) => s + i.amount, 0);
-    const bankFixedRemaining = bankFixedItems.filter((i) => !i.paid).reduce((s, i) => s + i.amount, 0);
-    const bankFixedTotal = bankFixedPaid + bankFixedRemaining;
-
-    // 2. Cal & Max monthly charges
+    // 2. Cal (כאל) - uploaded transactions + confirmed Cal standing orders NOT YET in this month's file
     const calTx = transactions.filter((t) => inMonth(t) && t.account === 'כאל' && t.tx_type === 'expense');
-    const maxTx = transactions.filter((t) => inMonth(t) && t.account === 'מקס' && t.tx_type === 'expense');
     const calFileTotal = calTx.reduce((s, t) => s + Number(t.amount), 0);
-    const maxFileTotal = maxTx.reduce((s, t) => s + Number(t.amount), 0);
 
-    const calRecurring = creditCommitments.recurringList.filter((r) => r.account === 'כאל');
-    const maxRecurring = creditCommitments.recurringList.filter((r) => r.account === 'מקס');
+    const calStandingStatus = CONFIRMED_CAL_FIXED
+      .filter((c) => !ignoredCommitments.has(c.name))
+      .map((c) => {
+        const hits = calTx.filter((t) => c.match.test(t.description || ''));
+        const paidAmt = hits.reduce((s, t) => s + Number(t.amount), 0);
+        const isFullyPaid = paidAmt >= c.amount * 0.85;
+        const pendingAmt = isFullyPaid ? 0 : Math.max(0, Math.round((c.amount - paidAmt) * 100) / 100);
+        return {
+          name: c.name,
+          expectedAmount: c.amount,
+          paidAmount: paidAmt,
+          pendingAmount: pendingAmt,
+          inFile: isFullyPaid,
+          partial: hits.length > 0 && !isFullyPaid,
+        };
+      });
+
     const calManualFixed = manualFixedItems.filter((m) => m.account === 'כאל');
+    calManualFixed.forEach((m) => {
+      const hit = calTx.find((t) => (t.description || '').includes(m.name));
+      calStandingStatus.push({
+        name: m.name,
+        expectedAmount: Number(m.amount),
+        paidAmount: hit ? Number(hit.amount) : 0,
+        pendingAmount: hit ? 0 : Number(m.amount),
+        inFile: Boolean(hit),
+        dbCategory: m.dbCategory,
+      });
+    });
+
+    const calPendingStandingSum = calStandingStatus.reduce((s, r) => s + r.pendingAmount, 0);
+    const calFixedTotal = calStandingStatus.reduce((s, r) => s + (r.inFile ? r.paidAmount : r.expectedAmount), 0);
+    const calProjected10th = cardOverrides.cal !== null
+      ? cardOverrides.cal
+      : (calFileTotal + calPendingStandingSum);
+
+    // 3. Max (מקס)
+    const maxTx = transactions.filter((t) => inMonth(t) && t.account === 'מקס' && t.tx_type === 'expense');
+    const maxFileTotal = maxTx.reduce((s, t) => s + Number(t.amount), 0);
     const maxManualFixed = manualFixedItems.filter((m) => m.account === 'מקס');
+    const maxRecurringSum = creditCommitments.recurringList
+      .filter((r) => r.account === 'מקס')
+      .reduce((s, r) => s + r.amount, 0) + maxManualFixed.reduce((s, r) => s + Number(r.amount), 0);
+    const maxProjected10th = cardOverrides.max !== null ? cardOverrides.max : (maxFileTotal || maxRecurringSum);
 
-    const calRecurringSum = calRecurring.reduce((s, r) => s + r.amount, 0) + calManualFixed.reduce((s, r) => s + Number(r.amount), 0);
-    const maxRecurringSum = maxRecurring.reduce((s, r) => s + r.amount, 0) + maxManualFixed.reduce((s, r) => s + Number(r.amount), 0);
+    // 4. Upcoming Income before / on the 10th of next month
+    const hasChildAllowanceThisMonth = monthBankInc.some((t) => /קצב|קיצב|ביטוח לאומי|ב\.\s*לאומי/i.test(t.description || ''));
+    const childAllowancePending = hasChildAllowanceThisMonth ? 0 : DEFAULT_CHILD_ALLOWANCE;
+    const nextMonthSalaries = cardOverrides.expectedSalaries !== null ? cardOverrides.expectedSalaries : DEFAULT_MONTHLY_SALARIES;
+    const expectedIncomeTo10th = childAllowancePending + nextMonthSalaries;
 
-    const calDisplayTotal = cardOverrides.cal !== null ? cardOverrides.cal : (calFileTotal || calRecurringSum);
-    const maxDisplayTotal = cardOverrides.max !== null ? cardOverrides.max : (maxFileTotal || maxRecurringSum);
+    // 5. Net Balance & Headroom AFTER the 10th of the month!
+    const total10thDebits = bankFixedNextCycle + calProjected10th + maxProjected10th;
+    const availableBefore10th = bankStatus.balance + expectedIncomeTo10th;
+    const projectedAfter10th = availableBefore10th - total10thDebits;
+    const headroomAfter10th = projectedAfter10th + bankStatus.overdraft;
 
-    const totalCardsNextMonth = calDisplayTotal + maxDisplayTotal;
-    const totalOutflowMonth = bankFixedTotal + bankVariablePaid + totalCardsNextMonth;
-    const remainingIncomeExpected = cardOverrides.expectedSalaries !== null
-      ? Math.max(0, cardOverrides.expectedSalaries - income)
-      : monthlyForecast.upcomingIncome;
-    const endBalanceBankOnly = bankStatus.balance + remainingIncomeExpected - bankFixedRemaining;
-    const headroomBankOnly = endBalanceBankOnly + bankStatus.overdraft;
+    // 6. Clean Month ("חודש שבו אני לא נוגע בכלום") — fixed income vs fixed recurring only
+    const cleanMonthIncome = nextMonthSalaries + DEFAULT_CHILD_ALLOWANCE;
+    const cleanMonthBankFixed = bankFixedNextCycle;
+    const cleanMonthCalFixed = CONFIRMED_CAL_FIXED
+      .filter((c) => !ignoredCommitments.has(c.name))
+      .reduce((s, c) => s + c.amount, 0) + calManualFixed.reduce((s, m) => s + Number(m.amount), 0);
+    const cleanMonthMaxInstallments = maxRecurringSum > 0 ? maxRecurringSum : maxFileTotal;
+    const cleanMonthTotalFixed = cleanMonthBankFixed + cleanMonthCalFixed + cleanMonthMaxInstallments;
+    const cleanMonthFreeCash = cleanMonthIncome - cleanMonthTotalFixed;
 
     return {
       refMonth,
       bankFixedItems,
       bankFixedPaid,
-      bankFixedRemaining,
       bankFixedTotal,
-      bankVariablePaid,
+      bankFixedNextCycle,
       calTx,
-      maxTx,
       calFileTotal,
+      calStandingStatus,
+      calPendingStandingSum,
+      calFixedTotal,
+      calProjected10th,
+      maxTx,
       maxFileTotal,
-      calRecurring,
-      maxRecurring,
-      calManualFixed,
-      maxManualFixed,
-      calRecurringSum,
       maxRecurringSum,
-      calDisplayTotal,
-      maxDisplayTotal,
-      totalCardsNextMonth,
-      totalOutflowMonth,
-      remainingIncomeExpected,
-      endBalanceBankOnly,
-      headroomBankOnly,
+      maxProjected10th,
+      childAllowancePending,
+      nextMonthSalaries,
+      expectedIncomeTo10th,
+      availableBefore10th,
+      total10thDebits,
+      projectedAfter10th,
+      headroomAfter10th,
+      cleanMonthIncome,
+      cleanMonthBankFixed,
+      cleanMonthCalFixed,
+      cleanMonthMaxInstallments,
+      cleanMonthTotalFixed,
+      cleanMonthFreeCash,
     };
-  }, [transactions, filterMonth, availableMonths, monthlyForecast, creditCommitments, cardOverrides, manualFixedItems, bankStatus, income]);
+  }, [transactions, filterMonth, availableMonths, creditCommitments, cardOverrides, manualFixedItems, bankStatus, ignoredCommitments]);
 
   async function saveCardUpcoming(e) {
     e.preventDefault();
@@ -714,34 +781,44 @@ export default function App() {
     setAiMessages((prev) => [...prev, { role: 'user', text: q }]);
 
     const contextPayload = {
-      selectedMonth: organizedSummary.refMonth,
-      bankStatus: {
-        currentBalance: bankStatus.balance,
+      todayDate: new Date().toISOString().slice(0, 10),
+      cycleModel: 'מחזור ה-10 לחודש (כל החיובים הקבועים וכאל+מקס יורדים ב-10 לחודש, מלבד ₪60 מפעל הפיס ב-1 לחודש)',
+      upcoming10thCycle: {
+        bankBalanceToday: bankStatus.balance,
         overdraftLimit: -bankStatus.overdraft,
-        headroomLeft: bankStatus.headroom,
+        headroomToday: bankStatus.headroom,
+        expectedIncomeUntil10th: {
+          childAllowancePending: organizedSummary.childAllowancePending,
+          salaries: organizedSummary.nextMonthSalaries,
+          totalIncome: organizedSummary.expectedIncomeTo10th,
+        },
+        availableBefore10thDebits: organizedSummary.availableBefore10th,
+        debitsOn10th: {
+          bankFixedTotal: organizedSummary.bankFixedNextCycle,
+          bankFixedItems: organizedSummary.bankFixedItems.map((i) => ({ name: i.name, amount: i.amount, day: i.day })),
+          calExcelSoFar: organizedSummary.calFileTotal,
+          calPendingStandingSum: organizedSummary.calPendingStandingSum,
+          calPendingStandingItems: organizedSummary.calStandingStatus
+            .filter((r) => r.pendingAmount > 0)
+            .map((r) => ({ name: r.name, pendingAmount: r.pendingAmount })),
+          calProjectedTotalOn10th: organizedSummary.calProjected10th,
+          maxTotalOn10th: organizedSummary.maxProjected10th,
+          maxItems: organizedSummary.maxTx.map((t) => ({ description: t.description, amount: Number(t.amount) })),
+          totalAllDebitsOn10th: organizedSummary.total10thDebits,
+        },
+        projectedBalanceAfter10th: organizedSummary.projectedAfter10th,
+        projectedHeadroomFromOverdraftAfter10th: organizedSummary.headroomAfter10th,
       },
-      incomeReceivedThisMonth: income,
-      expectedRemainingIncomeThisMonth: organizedSummary.remainingIncomeExpected,
-      bankFixedDebits: {
-        total: organizedSummary.bankFixedTotal,
-        alreadyPaid: organizedSummary.bankFixedPaid,
-        stillRemainingThisMonth: organizedSummary.bankFixedRemaining,
-        items: organizedSummary.bankFixedItems.map((i) => ({ name: i.name, amount: i.amount, paid: i.paid })),
+      cleanMonthBaseline: {
+        description: 'חודש נקי שבו לא נוגעים בכלום (הכנסות קבועות פחות הוצאות קבועות בלבד, בלי קניות משתנות)',
+        regularIncome: organizedSummary.cleanMonthIncome,
+        bankFixed: organizedSummary.cleanMonthBankFixed,
+        calFixed: organizedSummary.cleanMonthCalFixed,
+        maxRunningInstallments: organizedSummary.cleanMonthMaxInstallments,
+        totalFixedCommitments: organizedSummary.cleanMonthTotalFixed,
+        freeCashForLivingAndSaving: organizedSummary.cleanMonthFreeCash,
+        annualInsuranceNote: 'ביטוח חובה שנתי מתחדש באותה תוכנית (כ-₪237 לחודש כשפעיל)',
       },
-      creditCards: {
-        calTotal: organizedSummary.calDisplayTotal,
-        calRecurringSum: organizedSummary.calRecurringSum,
-        maxTotal: organizedSummary.maxDisplayTotal,
-        maxRecurringSum: organizedSummary.maxRecurringSum,
-        futureInstallmentsTotal: creditCommitments.futureInstallmentsTotal,
-        installments: creditCommitments.installmentsList.map((i) => ({
-          name: i.description,
-          monthly: i.monthlyAmount,
-          remainingCount: i.remainingCount,
-          remainingTotal: i.remainingTotal,
-        })),
-      },
-      projectedEndOfMonthBankBalance: organizedSummary.endBalanceBankOnly,
       activeLoans: activeLoans.map((l) => ({
         name: l.name,
         monthly: l.monthly,
@@ -749,14 +826,14 @@ export default function App() {
         remainingPayments: l.remaining,
         endDate: l.endDate,
       })),
-      topCategoriesThisMonth: categoryBreakdown.slice(0, 6).map((c) => ({ category: c.cat, amount: c.value })),
+      februaryNote: 'צפויה פעימה נוספת של מענק עבודה בפברואר',
     };
 
     try {
       const res = await fetch('/api/ai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: q, context: contextPayload }),
+        body: JSON.stringify({ question: q, history: aiMessages, context: contextPayload }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -1326,7 +1403,7 @@ export default function App() {
       <div className="min-h-screen flex items-center justify-center p-4 bg-slate-100">
         <form onSubmit={handleLogin} className="bg-white p-7 rounded-2xl shadow-lg max-w-sm w-full space-y-4 border border-slate-200">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center">
+            <div className="w-10 h-10 rounded-xl bg-rose-400 text-white flex items-center justify-center">
               <Wallet className="w-5 h-5" />
             </div>
             <div>
@@ -1337,7 +1414,7 @@ export default function App() {
           {authError && <p className="text-xs text-rose-600 bg-rose-50 p-2.5 rounded-xl">{authError}</p>}
           <input type="email" required placeholder="אימייל" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm" />
           <input type="password" required placeholder="סיסמה" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm" />
-          <button type="submit" className="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-2.5 rounded-xl font-semibold text-sm transition">כניסה למערכת</button>
+          <button type="submit" className="w-full bg-rose-400 hover:bg-rose-500 text-white py-2.5 rounded-xl font-semibold text-sm transition">כניסה למערכת</button>
         </form>
       </div>
     );
@@ -1346,11 +1423,11 @@ export default function App() {
   const maxTrend = Math.max(1, ...monthlyTrend.flatMap((m) => [m.income, m.expense]));
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+    <div className="min-h-screen bg-[#fff9fa] text-slate-900 flex flex-col">
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-sm">
+            <div className="w-9 h-9 rounded-xl bg-rose-400 text-white flex items-center justify-center shadow-sm">
               <Wallet className="w-5 h-5" />
             </div>
             <div>
@@ -1370,7 +1447,7 @@ export default function App() {
                 key={id}
                 onClick={() => setActiveTab(id)}
                 className={`px-3.5 py-1.5 rounded-lg text-sm font-medium flex items-center gap-1.5 transition ${
-                  activeTab === id ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                  activeTab === id ? 'bg-rose-400 text-white' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 <Icon className="w-4 h-4" />
@@ -1387,7 +1464,7 @@ export default function App() {
               <Sparkles className="w-4 h-4 text-amber-300" />
               <span>יועץ AI</span>
             </button>
-            <button onClick={() => setShowAddTx(true)} className="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1 shadow-sm">
+            <button onClick={() => setShowAddTx(true)} className="bg-rose-400 hover:bg-rose-500 text-white px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1 shadow-sm">
               <Plus className="w-4 h-4" />
               <span className="hidden sm:inline">תנועה חדשה</span>
             </button>
@@ -1407,7 +1484,7 @@ export default function App() {
             <button
               key={id}
               onClick={() => setActiveTab(id)}
-              className={`px-3 py-1 rounded-lg text-xs font-medium ${activeTab === id ? 'bg-slate-900 text-white' : 'text-slate-600'}`}
+              className={`px-3 py-1 rounded-lg text-xs font-medium ${activeTab === id ? 'bg-rose-400 text-white' : 'text-slate-600'}`}
             >
               {label}
             </button>
@@ -1417,7 +1494,7 @@ export default function App() {
 
       {toast && (
         <div className={`fixed bottom-4 left-4 z-50 px-4 py-3 rounded-xl shadow-lg text-sm font-medium text-white ${
-          toast.type === 'error' ? 'bg-rose-600' : toast.type === 'info' ? 'bg-slate-800' : 'bg-indigo-600'
+          toast.type === 'error' ? 'bg-rose-600' : toast.type === 'info' ? 'bg-slate-800' : 'bg-rose-400'
         }`}>
           {toast.msg}
         </div>
@@ -1428,11 +1505,11 @@ export default function App() {
         {(activeTab === 'dashboard' || activeTab === 'transactions') && (
           <div className="bg-white p-3.5 rounded-2xl border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
             <div className="flex flex-wrap items-center gap-2">
-              <select value={filterMonth} onChange={(e) => setFilterMonth(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium">
+              <select value={filterMonth} onChange={(e) => setFilterMonth(e.target.value)} className="bg-[#fff9fa] border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium">
                 <option value="all">כל החודשים</option>
                 {availableMonths.map((m) => <option key={m} value={m}>{m}</option>)}
               </select>
-              <select value={filterAccount} onChange={(e) => setFilterAccount(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium">
+              <select value={filterAccount} onChange={(e) => setFilterAccount(e.target.value)} className="bg-[#fff9fa] border border-slate-200 rounded-xl px-3 py-2 text-sm font-medium">
                 <option value="all">כל החשבונות</option>
                 <option value="מזרחי טפחות">מזרחי טפחות</option>
                 <option value="כאל">כאל</option>
@@ -1442,12 +1519,12 @@ export default function App() {
             <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2">
               <div className="hidden sm:flex flex-wrap items-center gap-2 text-[11px]">
                 {accountSyncStatus.map((s) => (
-                  <span key={s.account} className={`px-2 py-1 rounded-lg border ${s.lastDate ? 'bg-slate-50 border-slate-200 text-slate-600' : 'bg-amber-50 border-amber-200 text-amber-700'}`}>
+                  <span key={s.account} className={`px-2 py-1 rounded-lg border ${s.lastDate ? 'bg-[#fff9fa] border-slate-200 text-slate-600' : 'bg-amber-50 border-amber-200 text-amber-700'}`}>
                     <strong>{s.account}:</strong> {s.lastDate || 'טרם עלה'}
                   </span>
                 ))}
               </div>
-              <button onClick={copyWhatsAppSummary} className="text-xs font-medium bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-2 rounded-xl flex items-center gap-1">
+              <button onClick={copyWhatsAppSummary} className="text-xs font-medium bg-rose-50 hover:bg-rose-100 text-rose-700 px-3 py-2 rounded-xl flex items-center gap-1">
                 <Share2 className="w-3.5 h-3.5" />
                 העתק סיכום
               </button>
@@ -1472,198 +1549,247 @@ export default function App() {
                 )}
               </div>
             )}
-            {/* Bank Account & Overdraft Card (Visible prominently on both Mobile & Desktop) */}
-            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
-              <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-9 h-9 rounded-xl bg-slate-900 text-white flex items-center justify-center">
-                    <Landmark className="w-4 h-4" />
+            {/* HERO CARD: The 10th-of-Month Cycle Equation + Overdraft */}
+            <div className="bg-gradient-to-br from-white via-[#fff5f7] to-rose-50/70 p-5 sm:p-6 rounded-3xl border border-rose-200/80 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold bg-rose-100/80 text-rose-700 px-2.5 py-0.5 rounded-full mb-1.5">
+                    <Landmark className="w-3.5 h-3.5" />
+                    מחזור ה־10 לחודש · מזרחי טפחות
                   </div>
-                  <div>
-                    <h2 className="font-bold text-sm text-slate-900">מצב חשבון בבנק (מזרחי טפחות)</h2>
-                    <p className="text-xs text-slate-500">מסגרת מינוס מוגדרת: {formatNIS(-bankStatus.overdraft)}</p>
+                  <div className="text-xs text-slate-500">אם לא תיגע בכלום מעכשיו — אחרי החיובים של ה־10 לחודש יישאר בעו״ש:</div>
+                  <div className="flex flex-wrap items-baseline gap-3 mt-1">
+                    <span className={`text-3xl sm:text-4xl font-black tracking-tight ${organizedSummary.projectedAfter10th >= 0 ? 'text-teal-600' : organizedSummary.headroomAfter10th >= 0 ? 'text-rose-500' : 'text-rose-700'}`}>
+                      {formatNIS(organizedSummary.projectedAfter10th)}
+                    </span>
+                    <span className="text-xs sm:text-sm font-semibold text-slate-600 bg-white/90 border border-rose-100 px-3 py-1 rounded-xl">
+                      {organizedSummary.headroomAfter10th >= 0 ? (
+                        <>מרווח מהמסגרת ({formatNIS(-bankStatus.overdraft)}): <strong className="text-rose-600">{formatNIS(organizedSummary.headroomAfter10th)}</strong></>
+                      ) : (
+                        <span className="text-rose-700">חריגה צפויה: {formatNIS(Math.abs(organizedSummary.headroomAfter10th))}</span>
+                      )}
+                    </span>
                   </div>
                 </div>
-                <button
-                  onClick={() => {
-                    setBankForm({ balance: String(bankStatus.balance), overdraft: String(bankStatus.overdraft) });
-                    setShowBankModal(true);
-                  }}
-                  className="text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 px-3 py-1.5 rounded-xl"
-                >
-                  עדכן יתרה / מסגרת
-                </button>
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBankForm({ balance: String(bankStatus.balance), overdraft: String(bankStatus.overdraft) });
+                      setShowBankModal(true);
+                    }}
+                    className="text-xs font-semibold bg-white hover:bg-rose-50 text-slate-700 border border-rose-200 px-3 py-1.5 rounded-xl transition"
+                  >
+                    עדכן יתרה / מסגרת
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSalaryInput(String(cardOverrides.expectedSalaries ?? DEFAULT_MONTHLY_SALARIES));
+                      setShowSalaryModal(true);
+                    }}
+                    className="text-xs font-semibold bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 px-3 py-1.5 rounded-xl transition"
+                  >
+                    עדכן משכורות
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowFixedModal(true)}
+                    className="text-xs font-semibold bg-rose-400 hover:bg-rose-500 text-white px-3 py-1.5 rounded-xl flex items-center gap-1 transition"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    הורדה קבועה
+                  </button>
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
-                <div>
-                  <div className="text-xs text-slate-500">יתרה נוכחית</div>
-                  <div className={`text-2xl font-extrabold ${bankStatus.balance >= 0 ? 'text-sky-600' : 'text-rose-600'}`}>
+              {/* 4-Step Visual Equation */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+                <div className="bg-white/90 p-3 rounded-2xl border border-rose-100">
+                  <div className="text-[11px] text-slate-500">יתרה היום בבנק</div>
+                  <div className={`text-base sm:text-lg font-extrabold mt-0.5 ${bankStatus.balance >= 0 ? 'text-teal-600' : 'text-rose-600'}`}>
                     {formatNIS(bankStatus.balance)}
                   </div>
+                  <div className="text-[10px] text-slate-400">מרווח היום: {formatNIS(bankStatus.headroom)}</div>
                 </div>
-                <div>
-                  <div className="text-xs text-slate-500">מרווח פנוי עד קצה המסגרת</div>
-                  <div className={`text-lg font-bold ${bankStatus.headroom > 1500 ? 'text-indigo-600' : 'text-rose-600'}`}>
-                    {formatNIS(bankStatus.headroom)}
+
+                <div className="bg-white/90 p-3 rounded-2xl border border-rose-100">
+                  <div className="text-[11px] text-slate-500">+ כניסות עד ה־10</div>
+                  <div className="text-base sm:text-lg font-extrabold text-teal-600 mt-0.5">
+                    +{formatNIS(organizedSummary.expectedIncomeTo10th)}
+                  </div>
+                  <div className="text-[10px] text-slate-400 truncate">
+                    משכורות {formatNIS(organizedSummary.nextMonthSalaries)}{organizedSummary.childAllowancePending > 0 ? ` + קצבה ₪${organizedSummary.childAllowancePending}` : ''}
                   </div>
                 </div>
-                <div>
-                  <div className="flex justify-between text-xs text-slate-500 mb-1">
-                    <span>ניצול מסגרת המינוס</span>
-                    <span className="font-bold">{bankStatus.usedPct}%</span>
+
+                <div className="bg-white/90 p-3 rounded-2xl border border-rose-100">
+                  <div className="text-[11px] text-slate-500">− יורד ב־10 (הכל)</div>
+                  <div className="text-base sm:text-lg font-extrabold text-rose-600 mt-0.5">
+                    -{formatNIS(organizedSummary.total10thDebits)}
                   </div>
-                  <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                  <div className="text-[10px] text-slate-400">בנק + כאל + מקס</div>
+                </div>
+
+                <div className="bg-white/90 p-3 rounded-2xl border border-rose-200">
+                  <div className="flex justify-between items-center text-[11px] text-slate-500">
+                    <span>ניצול מסגרת היום</span>
+                    <span className="font-bold text-slate-700">{bankStatus.usedPct}%</span>
+                  </div>
+                  <div className="w-full h-2.5 bg-rose-100 rounded-full overflow-hidden my-2">
                     <div
-                      className={`h-full rounded-full ${bankStatus.usedPct >= 80 ? 'bg-rose-500' : bankStatus.usedPct >= 50 ? 'bg-amber-500' : 'bg-indigo-600'}`}
+                      className={`h-full rounded-full ${bankStatus.usedPct >= 80 ? 'bg-rose-600' : bankStatus.usedPct >= 50 ? 'bg-amber-400' : 'bg-rose-400'}`}
                       style={{ width: `${bankStatus.usedPct}%` }}
                     />
                   </div>
+                  <div className="text-[10px] text-slate-400">מסגרת מוגדרת: {formatNIS(-bankStatus.overdraft)}</div>
                 </div>
               </div>
             </div>
 
-            {/* CRYSTAL-CLEAR 4 CARDS (Mobile & Desktop): Bank Fixed, Cal, Max, End-of-Month Summary */}
+            {/* 4 ACTIONABLE CARDS: Bank Fixed | Cal 10th | Max 10th | Clean Month Baseline */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
               {/* 1. Bank Fixed Debits */}
               <div
                 onClick={() => setActiveCardDetail((v) => (v === 'bank' ? null : 'bank'))}
-                className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm cursor-pointer hover:border-indigo-300 transition"
+                className={`bg-white p-4 sm:p-5 rounded-2xl border shadow-sm cursor-pointer transition ${activeCardDetail === 'bank' ? 'border-rose-400 ring-2 ring-rose-100' : 'border-rose-100 hover:border-rose-300'}`}
               >
                 <div className="flex justify-between items-center mb-1.5">
-                  <span className="text-xs sm:text-sm font-medium text-slate-500">קבועות בבנק</span>
-                  <Landmark className="w-4 h-4 text-slate-700" />
+                  <span className="text-xs sm:text-sm font-medium text-slate-500">קבועות בבנק (ל־10)</span>
+                  <Landmark className="w-4 h-4 text-rose-400" />
                 </div>
-                <div className="text-xl sm:text-2xl font-extrabold text-slate-900">{formatNIS(organizedSummary.bankFixedTotal)}</div>
-                <div className="text-[11px] text-slate-500 mt-1">
-                  ירד: {formatNIS(organizedSummary.bankFixedPaid)} · <strong className="text-rose-600">עוד יירד: {formatNIS(organizedSummary.bankFixedRemaining)}</strong>
+                <div className="text-xl sm:text-2xl font-extrabold text-slate-800">{formatNIS(organizedSummary.bankFixedNextCycle)}</div>
+                <div className="text-[11px] text-slate-500 mt-1 flex justify-between">
+                  <span>ליסינג, הלוואה, ארנונה</span>
+                  <span className="text-rose-500 font-semibold">פירוט</span>
                 </div>
               </div>
 
-              {/* 2. Cal (כאל) */}
+              {/* 2. Cal (כאל - צפי ל-10) */}
               <div
                 onClick={() => setActiveCardDetail((v) => (v === 'כאל' ? null : 'כאל'))}
-                className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm cursor-pointer hover:border-indigo-300 transition"
+                className={`bg-white p-4 sm:p-5 rounded-2xl border shadow-sm cursor-pointer transition ${activeCardDetail === 'כאל' ? 'border-rose-400 ring-2 ring-rose-100' : 'border-rose-100 hover:border-rose-300'}`}
               >
                 <div className="flex justify-between items-center mb-1.5">
-                  <span className="text-xs sm:text-sm font-medium text-slate-500">חיוב כאל</span>
-                  <CreditCard className="w-4 h-4 text-indigo-600" />
+                  <span className="text-xs sm:text-sm font-medium text-slate-500">צפי כאל (ב־10)</span>
+                  <CreditCard className="w-4 h-4 text-rose-400" />
                 </div>
-                <div className="text-xl sm:text-2xl font-extrabold text-indigo-600">{formatNIS(organizedSummary.calDisplayTotal)}</div>
+                <div className="text-xl sm:text-2xl font-extrabold text-rose-600">{formatNIS(organizedSummary.calProjected10th)}</div>
                 <div className="text-[11px] text-slate-500 mt-1 flex items-center justify-between gap-1">
-                  <span>{cardOverrides.cal !== null ? 'הוזן ידנית' : `${organizedSummary.calTx.length} עסקאות`} · קבועים: {formatNIS(organizedSummary.calRecurringSum)}</span>
+                  <span className="truncate">
+                    {cardOverrides.cal !== null
+                      ? 'הוזן ידנית'
+                      : `באקסל ${formatNIS(organizedSummary.calFileTotal)} + קבועות ${formatNIS(organizedSummary.calPendingStandingSum)}`}
+                  </span>
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      setCardForm({ cal: String(cardOverrides.cal ?? organizedSummary.calFileTotal ?? ''), max: String(cardOverrides.max ?? organizedSummary.maxFileTotal ?? '') });
+                      setCardForm({ cal: String(cardOverrides.cal ?? Math.round(organizedSummary.calProjected10th)), max: String(cardOverrides.max ?? Math.round(organizedSummary.maxProjected10th)) });
                       setShowCardModal(true);
                     }}
-                    className="text-indigo-600 font-semibold underline shrink-0"
+                    className="text-rose-500 font-semibold underline shrink-0"
                   >
                     עדכן
                   </button>
                 </div>
               </div>
 
-              {/* 3. Max (מקס) */}
+              {/* 3. Max (מקס - ל-10) */}
               <div
                 onClick={() => setActiveCardDetail((v) => (v === 'מקס' ? null : 'מקס'))}
-                className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm cursor-pointer hover:border-indigo-300 transition"
+                className={`bg-white p-4 sm:p-5 rounded-2xl border shadow-sm cursor-pointer transition ${activeCardDetail === 'מקס' ? 'border-rose-400 ring-2 ring-rose-100' : 'border-rose-100 hover:border-rose-300'}`}
               >
                 <div className="flex justify-between items-center mb-1.5">
-                  <span className="text-xs sm:text-sm font-medium text-slate-500">חיוב מקס</span>
-                  <CreditCard className="w-4 h-4 text-amber-600" />
+                  <span className="text-xs sm:text-sm font-medium text-slate-500">צפי מקס (ב־10)</span>
+                  <CreditCard className="w-4 h-4 text-amber-500" />
                 </div>
-                <div className="text-xl sm:text-2xl font-extrabold text-amber-600">{formatNIS(organizedSummary.maxDisplayTotal)}</div>
+                <div className="text-xl sm:text-2xl font-extrabold text-amber-600">{formatNIS(organizedSummary.maxProjected10th)}</div>
                 <div className="text-[11px] text-slate-500 mt-1 flex items-center justify-between gap-1">
-                  <span>{cardOverrides.max !== null ? 'הוזן ידנית' : `${organizedSummary.maxTx.length} עסקאות`} · קבועים: {formatNIS(organizedSummary.maxRecurringSum)}</span>
+                  <span>{cardOverrides.max !== null ? 'הוזן ידנית' : `${organizedSummary.maxTx.length} עסקאות מהאקסל`}</span>
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      setCardForm({ cal: String(cardOverrides.cal ?? organizedSummary.calFileTotal ?? ''), max: String(cardOverrides.max ?? organizedSummary.maxFileTotal ?? '') });
+                      setCardForm({ cal: String(cardOverrides.cal ?? Math.round(organizedSummary.calProjected10th)), max: String(cardOverrides.max ?? Math.round(organizedSummary.maxProjected10th)) });
                       setShowCardModal(true);
                     }}
-                    className="text-indigo-600 font-semibold underline shrink-0"
+                    className="text-rose-500 font-semibold underline shrink-0"
                   >
                     עדכן
                   </button>
                 </div>
               </div>
 
-              {/* 4. End of Month Projection (Bank Balance based on Salaries vs Bank Fixed) */}
-              <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-sm">
-                <div className="flex justify-between items-center mb-1.5">
-                  <span className="text-xs sm:text-sm font-medium text-slate-500">יתרה צפויה בבנק (סוף חודש)</span>
-                  <Scale className="w-4 h-4 text-sky-600" />
-                </div>
-                <div className={`text-xl sm:text-2xl font-extrabold ${organizedSummary.endBalanceBankOnly >= 0 ? 'text-sky-600' : organizedSummary.headroomBankOnly >= 0 ? 'text-indigo-600' : 'text-rose-600'}`}>
-                  {formatNIS(organizedSummary.endBalanceBankOnly)}
-                </div>
-                <div className="text-[11px] mt-1 flex items-center justify-between gap-1">
-                  {organizedSummary.headroomBankOnly >= 0 ? (
-                    <span className="text-slate-500">מרווח מהמסגרת: <strong className="text-indigo-600">{formatNIS(organizedSummary.headroomBankOnly)}</strong></span>
-                  ) : (
-                    <span className="text-rose-600 font-semibold">חריגה מהמסגרת: {formatNIS(Math.abs(organizedSummary.headroomBankOnly))}</span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSalaryInput(String(cardOverrides.expectedSalaries ?? Math.round(monthlyAverages.avgIncome) ?? ''));
-                      setShowSalaryModal(true);
-                    }}
-                    className="text-indigo-600 font-semibold underline shrink-0"
-                  >
-                    משכורות
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Monthly Totals Strip (Salaries vs Bank & Next Month Credit Cards) */}
-            <div className="bg-white px-4 py-3 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                <span>נכנס החודש: <strong className="text-sky-600">{formatNIS(income)}</strong></span>
-                {organizedSummary.remainingIncomeExpected > 0 && (
-                  <span>עוד צפוי להיכנס: <strong className="text-sky-600">+{formatNIS(organizedSummary.remainingIncomeExpected)}</strong></span>
-                )}
-                <span>חיוב אשראי (כאל + מקס): <strong className="text-amber-600">{formatNIS(organizedSummary.totalCardsNextMonth)}</strong></span>
-                {creditCommitments.futureInstallmentsTotal > 0 && (
-                  <span className="text-slate-500">יתרת תשלומים: <strong>{formatNIS(creditCommitments.futureInstallmentsTotal)}</strong></span>
-                )}
-              </div>
-              <button
-                onClick={() => setShowFixedModal(true)}
-                className="text-xs font-semibold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-1.5 rounded-xl flex items-center gap-1"
+              {/* 4. Clean Month Baseline ("בחודש שבו אני לא נוגע בכלום") */}
+              <div
+                onClick={() => setActiveCardDetail((v) => (v === 'clean' ? null : 'clean'))}
+                className={`bg-gradient-to-br from-white to-rose-50/70 p-4 sm:p-5 rounded-2xl border shadow-sm cursor-pointer transition ${activeCardDetail === 'clean' ? 'border-rose-400 ring-2 ring-rose-100' : 'border-rose-200 hover:border-rose-300'}`}
               >
-                <Plus className="w-3.5 h-3.5" />
-                הוסף הורדה קבועה
-              </button>
+                <div className="flex justify-between items-center mb-1.5">
+                  <span className="text-xs sm:text-sm font-bold text-slate-700">חודש נקי (בלי הוצאות)</span>
+                  <Scale className="w-4 h-4 text-teal-600" />
+                </div>
+                <div className="text-xl sm:text-2xl font-extrabold text-teal-600">{formatNIS(organizedSummary.cleanMonthFreeCash)}</div>
+                <div className="text-[11px] text-slate-500 mt-1 flex justify-between gap-1">
+                  <span className="truncate">פנוי למחיה וחיסכון</span>
+                  <span className="text-rose-500 font-semibold shrink-0">פירוט</span>
+                </div>
+              </div>
             </div>
 
-            {/* Expandable Detail when clicking Bank Fixed / Cal / Max */}
+            {/* Expandable Detail Drawer */}
             {activeCardDetail && (
-              <div className="bg-white p-5 rounded-2xl border border-indigo-200 shadow-sm space-y-3">
+              <div className="bg-white p-5 rounded-2xl border border-rose-200 shadow-sm space-y-3">
                 <div className="flex items-center justify-between">
                   <h3 className="font-bold text-sm text-slate-900">
-                    {activeCardDetail === 'bank' && `פירוט הורדות קבועות בבנק (${organizedSummary.refMonth})`}
-                    {activeCardDetail === 'כאל' && `פירוט חיובי כאל (${organizedSummary.refMonth})`}
-                    {activeCardDetail === 'מקס' && `פירוט חיובי מקס (${organizedSummary.refMonth})`}
+                    {activeCardDetail === 'bank' && 'פירוט הורדות קבועות בבנק (ב־10 וב־1 לחודש)'}
+                    {activeCardDetail === 'כאל' && 'פירוט כאל ל־10 לחודש (באקסל + קבועות שטרם ירדו)'}
+                    {activeCardDetail === 'מקס' && 'פירוט מקס ל־10 לחודש'}
+                    {activeCardDetail === 'clean' && 'כמה נשאר בחודש נקי שבו לא נוגעים בכלום'}
                   </h3>
                   <button onClick={() => setActiveCardDetail(null)} className="text-xs text-slate-500 hover:text-slate-800">סגור</button>
                 </div>
 
+                {activeCardDetail === 'clean' && (
+                  <div className="space-y-3 text-xs sm:text-sm">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                      <div className="bg-teal-50/70 border border-teal-100 p-3 rounded-xl">
+                        <div className="text-slate-500 text-xs">הכנסות קבועות בחודש</div>
+                        <div className="text-lg font-extrabold text-teal-700">+{formatNIS(organizedSummary.cleanMonthIncome)}</div>
+                        <div className="text-[11px] text-slate-500">משכורות + קצבת ילדים</div>
+                      </div>
+                      <div className="bg-rose-50/60 border border-rose-100 p-3 rounded-xl">
+                        <div className="text-slate-500 text-xs">קבועות בבנק</div>
+                        <div className="text-lg font-extrabold text-rose-600">-{formatNIS(organizedSummary.cleanMonthBankFixed)}</div>
+                        <div className="text-[11px] text-slate-500">ליסינג, הלוואה, ארנונה, פיס</div>
+                      </div>
+                      <div className="bg-rose-50/60 border border-rose-100 p-3 rounded-xl">
+                        <div className="text-slate-500 text-xs">קבועות ומנויים בכאל</div>
+                        <div className="text-lg font-extrabold text-rose-600">-{formatNIS(organizedSummary.cleanMonthCalFixed)}</div>
+                        <div className="text-[11px] text-slate-500">לביא, מרום ₪200, ביטוחים, תקשורת</div>
+                      </div>
+                      <div className="bg-amber-50/60 border border-amber-100 p-3 rounded-xl">
+                        <div className="text-slate-500 text-xs">תשלומים רצים במקס</div>
+                        <div className="text-lg font-extrabold text-amber-700">-{formatNIS(organizedSummary.cleanMonthMaxInstallments)}</div>
+                        <div className="text-[11px] text-slate-500">יורדים זמנית עד סיום התשלומים</div>
+                      </div>
+                    </div>
+                    <div className="text-xs text-slate-600 bg-rose-50/50 border border-rose-100 px-3.5 py-2.5 rounded-xl">
+                      בסה״כ נשאר לך תקציב פנוי של <strong className="text-teal-700">{formatNIS(organizedSummary.cleanMonthFreeCash)}</strong> לחודש (או כ־<strong>{formatNIS(organizedSummary.cleanMonthFreeCash - 237)}</strong> כשמתחדש ביטוח החובה השנתי). פעימת מענק העבודה בפברואר היא בונוס מעבר לסכום הזה.
+                    </div>
+                  </div>
+                )}
+
                 {activeCardDetail === 'bank' && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                    {organizedSummary.bankFixedItems.length === 0 ? (
-                      <p className="text-xs text-slate-400">לא זוהו הורדות קבועות בבנק</p>
-                    ) : organizedSummary.bankFixedItems.map((item, idx) => (
-                      <div key={idx} className="flex justify-between items-center gap-2 text-xs bg-slate-50 px-3 py-2 rounded-xl border border-slate-100">
+                    {organizedSummary.bankFixedItems.map((item, idx) => (
+                      <div key={idx} className="flex justify-between items-center gap-2 text-xs bg-rose-50/40 px-3 py-2 rounded-xl border border-rose-100">
                         <div className="truncate flex-1">
                           <div className="font-medium text-slate-800 truncate">{item.name}</div>
-                          <div className={`text-[10px] ${item.paid ? 'text-sky-600 font-semibold' : 'text-amber-600 font-semibold'}`}>
-                            {item.paid ? `ירד ב-${item.date}` : 'צפוי לרדת החודש'}
+                          <div className={`text-[10px] ${item.paidThisMonth ? 'text-teal-600 font-semibold' : 'text-amber-600 font-semibold'}`}>
+                            {item.paidThisMonth ? `ירד החודש (${item.date})` : `כל ${item.day} לחודש`}
                           </div>
                         </div>
                         <span className="font-bold text-rose-600 shrink-0">{formatNIS(item.amount)}</span>
@@ -1679,80 +1805,74 @@ export default function App() {
                   </div>
                 )}
 
-                {(activeCardDetail === 'כאל' || activeCardDetail === 'מקס') && (() => {
-                  const isCal = activeCardDetail === 'כאל';
-                  const list = isCal ? organizedSummary.calTx : organizedSummary.maxTx;
-                  const recs = isCal ? organizedSummary.calRecurring : organizedSummary.maxRecurring;
-                  const manuals = isCal ? organizedSummary.calManualFixed : organizedSummary.maxManualFixed;
-                  return (
-                    <div className="space-y-3">
-                      <div className="flex flex-wrap gap-2 text-xs">
-                        <span className="bg-slate-100 px-2.5 py-1 rounded-lg">קבועים שזוהו: <strong>{formatNIS(isCal ? organizedSummary.calRecurringSum : organizedSummary.maxRecurringSum)}</strong></span>
-                        <span className="bg-slate-100 px-2.5 py-1 rounded-lg">סך קובץ האקסל לחודש: <strong>{formatNIS(isCal ? organizedSummary.calFileTotal : organizedSummary.maxFileTotal)}</strong></span>
-                      </div>
-                      {(recs.length > 0 || manuals.length > 0) && (
-                        <div>
-                          <div className="text-xs font-semibold text-slate-600 mb-1.5">חיובים קבועים בכרטיס:</div>
-                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                            {recs.map((r, idx) => (
-                              <div key={idx} className="flex justify-between items-center gap-2 text-xs bg-indigo-50/60 px-3 py-2 rounded-xl">
-                                <span className="truncate font-medium">{r.name}</span>
-                                <span className="font-bold">{formatNIS(r.amount)}</span>
-                                <button onClick={() => toggleIgnoreCommitment(r.name)} className="text-slate-400 hover:text-rose-600"><X className="w-3.5 h-3.5" /></button>
-                              </div>
-                            ))}
-                            {manuals.map((m, idx) => (
-                              <div key={'m' + idx} className="flex justify-between items-center gap-2 text-xs bg-indigo-50/60 px-3 py-2 rounded-xl">
-                                <span className="truncate font-medium">{m.name}</span>
-                                <span className="font-bold">{formatNIS(m.amount)}</span>
-                                <button onClick={() => deleteManualFixed(m.dbCategory)} className="text-slate-400 hover:text-rose-600"><X className="w-3.5 h-3.5" /></button>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                      {list.length > 0 && (
-                        <div>
-                          <div className="text-xs font-semibold text-slate-600 mb-1.5">עסקאות החודש מהקובץ ({list.length}):</div>
-                          <div className="max-h-48 overflow-y-auto space-y-1">
-                            {list.slice(0, 20).map((t) => (
-                              <div key={t.id} className="flex justify-between text-xs bg-slate-50 px-3 py-1.5 rounded-lg">
-                                <span className="truncate max-w-[65%]">{t.tx_date} · {t.description}</span>
-                                <span className="font-bold">{formatNIS(t.amount)}</span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
+                {activeCardDetail === 'כאל' && (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap gap-2 text-xs">
+                      <span className="bg-slate-100 px-2.5 py-1 rounded-lg">ירד באקסל עד כה: <strong>{formatNIS(organizedSummary.calFileTotal)}</strong></span>
+                      <span className="bg-amber-50 text-amber-800 px-2.5 py-1 rounded-lg">קבועות שטרם ירדו החודש: <strong>+{formatNIS(organizedSummary.calPendingStandingSum)}</strong></span>
+                      <span className="bg-rose-50 text-rose-800 px-2.5 py-1 rounded-lg">צפי סופי ב־10: <strong>{formatNIS(organizedSummary.calProjected10th)}</strong></span>
                     </div>
-                  );
-                })()}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                      {organizedSummary.calStandingStatus.map((r, idx) => (
+                        <div key={idx} className={`flex justify-between items-center gap-2 text-xs px-3 py-2 rounded-xl border ${r.inFile ? 'bg-[#fff9fa] border-slate-100' : 'bg-rose-50/60 border-rose-200'}`}>
+                          <div className="truncate flex-1">
+                            <div className="font-medium truncate">{r.name}</div>
+                            <div className="text-[10px] text-slate-500">
+                              {r.inFile ? 'כבר כלול באקסל' : r.partial ? `ירד ${formatNIS(r.paidAmount)} · נותר ${formatNIS(r.pendingAmount)}` : 'צפוי לרדת בהמשך החודש'}
+                            </div>
+                          </div>
+                          <span className="font-bold shrink-0">{formatNIS(r.inFile ? r.paidAmount : r.expectedAmount)}</span>
+                          <button onClick={() => r.dbCategory ? deleteManualFixed(r.dbCategory) : toggleIgnoreCommitment(r.name)} className="text-slate-400 hover:text-rose-600">
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {activeCardDetail === 'מקס' && (
+                  <div className="space-y-2">
+                    {organizedSummary.maxTx.length === 0 ? (
+                      <p className="text-xs text-slate-400">אין עסקאות ממקס לחודש הנבחר</p>
+                    ) : (
+                      <div className="max-h-48 overflow-y-auto space-y-1">
+                        {organizedSummary.maxTx.map((t) => (
+                          <div key={t.id} className="flex justify-between text-xs bg-rose-50/40 px-3 py-1.5 rounded-lg">
+                            <span className="truncate max-w-[65%]">{t.tx_date} · {t.description}</span>
+                            <span className="font-bold">{formatNIS(t.amount)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
             {/* Collapsible Review Banner (Keeps Home calm until clicked!) */}
             {reviewGroups.length > 0 && (
-              <div className="bg-white rounded-2xl border border-indigo-200 shadow-sm overflow-hidden">
-                <div className="w-full px-4 sm:px-5 py-3 bg-indigo-50/70 flex flex-wrap items-center justify-between gap-2">
+              <div className="bg-white rounded-2xl border border-rose-200 shadow-sm overflow-hidden">
+                <div className="w-full px-4 sm:px-5 py-3 bg-rose-50/70 flex flex-wrap items-center justify-between gap-2">
                   <button
                     onClick={() => setShowReviewPanel(!showReviewPanel)}
                     className="flex items-center gap-2 text-right"
                   >
-                    <Sparkles className="w-4 h-4 text-indigo-600" />
+                    <Sparkles className="w-4 h-4 text-rose-500" />
                     <span className="font-bold text-sm">יש {reviewGroups.length} עסקים שממתינים לסיווג</span>
                   </button>
                   <div className="flex items-center gap-2">
                     <button
                       onClick={aiAutoCategorizeAll}
                       disabled={aiCategorizing}
-                      className="text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-3 py-1.5 rounded-xl flex items-center gap-1 transition"
+                      className="text-xs font-semibold bg-rose-400 hover:bg-rose-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-xl flex items-center gap-1 transition"
                     >
                       <Sparkles className="w-3.5 h-3.5 text-amber-300" />
                       {aiCategorizing ? 'מסווג...' : 'סווג הכל עם AI'}
                     </button>
                     <button
                       onClick={() => setShowReviewPanel(!showReviewPanel)}
-                      className="text-xs text-indigo-700 font-semibold flex items-center gap-1"
+                      className="text-xs text-rose-700 font-semibold flex items-center gap-1"
                     >
                       {showReviewPanel ? 'הסתר' : 'פתח'}
                       {showReviewPanel ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
@@ -1783,7 +1903,7 @@ export default function App() {
                     setLoanForm({ id: '', name: '', monthly: '', remainingPrincipal: '', totalPayments: '36', remainingPayments: '', endDate: '', dayOfMonth: '10' });
                     setShowLoanModal(true);
                   }}
-                  className="text-xs font-semibold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-1.5 rounded-xl flex items-center gap-1"
+                  className="text-xs font-semibold bg-rose-50 hover:bg-rose-100 text-rose-700 px-3 py-1.5 rounded-xl flex items-center gap-1"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   הוסף הלוואה
@@ -1797,7 +1917,7 @@ export default function App() {
                   {activeLoans.map((l) => {
                     const pct = l.total > 0 ? Math.min(100, Math.round((l.paid / l.total) * 100)) : 0;
                     return (
-                      <div key={l.id} className="bg-slate-50 border border-slate-100 rounded-xl p-3.5 space-y-2">
+                      <div key={l.id} className="bg-[#fff9fa] border border-slate-100 rounded-xl p-3.5 space-y-2">
                         <div className="flex items-start justify-between gap-2">
                           <div>
                             <div className="font-bold text-sm text-slate-900">{l.name}</div>
@@ -1821,7 +1941,7 @@ export default function App() {
                                 });
                                 setShowLoanModal(true);
                               }}
-                              className="text-[11px] text-indigo-600 hover:underline px-1"
+                              className="text-[11px] text-rose-500 hover:underline px-1"
                             >
                               ערוך
                             </button>
@@ -1836,7 +1956,7 @@ export default function App() {
                         </div>
                         {l.total > 0 && (
                           <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
-                            <div className="h-full bg-indigo-600 rounded-full" style={{ width: `${pct}%` }} />
+                            <div className="h-full bg-rose-400 rounded-full" style={{ width: `${pct}%` }} />
                           </div>
                         )}
                       </div>
@@ -1942,7 +2062,7 @@ export default function App() {
 
                   <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                     <div className="flex items-center gap-2 text-slate-500 text-xs font-semibold mb-2.5">
-                      <Store className="w-4 h-4 text-indigo-600" />
+                      <Store className="w-4 h-4 text-rose-500" />
                       <span>3 ההוצאות הגדולות החודש</span>
                     </div>
                     <div className="space-y-1.5">
@@ -1968,7 +2088,7 @@ export default function App() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">מקור הקובץ</label>
-                  <select value={importSource} onChange={(e) => setImportSource(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm">
+                  <select value={importSource} onChange={(e) => setImportSource(e.target.value)} className="w-full bg-[#fff9fa] border border-slate-200 rounded-xl px-3 py-2.5 text-sm">
                     <option value="auto">זיהוי אוטומטי (מתוכן ושם הקובץ)</option>
                     <option value="מזרחי טפחות">בנק מזרחי טפחות</option>
                     <option value="כאל">כרטיס אשראי כאל</option>
@@ -1977,31 +2097,31 @@ export default function App() {
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">שיוך</label>
-                  <select value={importOwner} onChange={(e) => setImportOwner(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-sm">
+                  <select value={importOwner} onChange={(e) => setImportOwner(e.target.value)} className="w-full bg-[#fff9fa] border border-slate-200 rounded-xl px-3 py-2.5 text-sm">
                     <option value="משותף">משותף</option>
                     <option value="אני">אני</option>
                     <option value="אשתי">אשתי</option>
                   </select>
                 </div>
               </div>
-              <label className="block border-2 border-dashed border-slate-300 hover:border-indigo-500 rounded-2xl p-8 text-center cursor-pointer bg-slate-50/50 transition">
-                <UploadCloud className="w-8 h-8 text-indigo-600 mx-auto mb-2" />
+              <label className="block border-2 border-dashed border-slate-300 hover:border-indigo-500 rounded-2xl p-8 text-center cursor-pointer bg-[#fff9fa]/50 transition">
+                <UploadCloud className="w-8 h-8 text-rose-500 mx-auto mb-2" />
                 <span className="text-sm font-semibold block">לחצו לבחירת קובץ Excel, CSV או PDF</span>
                 <input type="file" accept=".xlsx,.xls,.csv,.pdf" onChange={(e) => handleFileSelect(e.target.files?.[0])} className="hidden" />
               </label>
             </div>
 
             {/* Vision Screenshot / Receipt Import via AI */}
-            <div className="bg-white p-6 rounded-2xl border border-indigo-200 shadow-sm space-y-4">
+            <div className="bg-white p-6 rounded-2xl border border-rose-200 shadow-sm space-y-4">
               <div className="flex items-center gap-2">
-                <Sparkles className="w-5 h-5 text-indigo-600" />
+                <Sparkles className="w-5 h-5 text-rose-500" />
                 <h2 className="text-lg font-bold">קליטה מצילום מסך או תמונה (AI)</h2>
               </div>
               <p className="text-xs sm:text-sm text-slate-500">
                 צלמו מסך מהאפליקציה של הבנק, כאל, מקס או קבלה — וה-AI יוציא את היתרה והתנועות ישירות לאפליקציה.
               </p>
-              <label className="block border-2 border-dashed border-indigo-200 hover:border-indigo-500 rounded-2xl p-6 text-center cursor-pointer bg-indigo-50/30 transition">
-                <Sparkles className="w-7 h-7 text-indigo-600 mx-auto mb-1.5" />
+              <label className="block border-2 border-dashed border-rose-200 hover:border-indigo-500 rounded-2xl p-6 text-center cursor-pointer bg-rose-50/30 transition">
+                <Sparkles className="w-7 h-7 text-rose-500 mx-auto mb-1.5" />
                 <span className="text-sm font-semibold block">
                   {visionLoading ? 'ה-AI מנתח את התמונה...' : 'לחצו להעלאת צילום מסך / תמונה'}
                 </span>
@@ -2009,7 +2129,7 @@ export default function App() {
               </label>
 
               {visionResult && (
-                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
+                <div className="bg-[#fff9fa] border border-slate-200 rounded-2xl p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <div className="font-bold text-sm text-slate-900">{visionResult.summary || 'נתונים שזוהו מהתמונה'}</div>
@@ -2020,7 +2140,7 @@ export default function App() {
                     </div>
                     <button
                       onClick={saveVisionResult}
-                      className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-xl text-xs font-semibold"
+                      className="bg-rose-400 hover:bg-rose-500 text-white px-4 py-2 rounded-xl text-xs font-semibold"
                     >
                       שמור בענן
                     </button>
@@ -2048,12 +2168,12 @@ export default function App() {
                   </div>
                   <div className="flex gap-2">
                     <button onClick={() => setPendingRows([])} className="px-4 py-2 rounded-xl text-sm text-slate-600 hover:bg-slate-100">ביטול</button>
-                    <button onClick={confirmImport} className="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700">אישור ושמירה לענן</button>
+                    <button onClick={confirmImport} className="px-4 py-2 rounded-xl text-sm font-semibold bg-rose-400 text-white hover:bg-rose-500">אישור ושמירה לענן</button>
                   </div>
                 </div>
                 <div className="overflow-x-auto max-h-96">
                   <table className="w-full text-sm text-right">
-                    <thead className="bg-slate-50 text-xs text-slate-600">
+                    <thead className="bg-[#fff9fa] text-xs text-slate-600">
                       <tr>
                         <th className="p-3">סטטוס</th>
                         <th className="p-3">תאריך</th>
@@ -2088,9 +2208,9 @@ export default function App() {
               <div className="flex flex-wrap items-center gap-3 flex-1">
                 <div className="relative flex-1 min-w-[200px]">
                   <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-                  <input type="text" value={txSearch} onChange={(e) => setTxSearch(e.target.value)} placeholder="חיפוש בית עסק..." className="w-full bg-slate-50 border border-slate-200 rounded-xl pr-9 pl-3 py-2 text-sm" />
+                  <input type="text" value={txSearch} onChange={(e) => setTxSearch(e.target.value)} placeholder="חיפוש בית עסק..." className="w-full bg-[#fff9fa] border border-slate-200 rounded-xl pr-9 pl-3 py-2 text-sm" />
                 </div>
-                <select value={txCatFilter} onChange={(e) => setTxCatFilter(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm">
+                <select value={txCatFilter} onChange={(e) => setTxCatFilter(e.target.value)} className="bg-[#fff9fa] border border-slate-200 rounded-xl px-3 py-2 text-sm">
                   <option value="all">כל הקטגוריות</option>
                   {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
                 </select>
@@ -2100,7 +2220,7 @@ export default function App() {
                 </label>
               </div>
               <div className="flex items-center gap-2">
-                <button onClick={recategorizeAll} className="text-xs font-medium bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-2 rounded-xl flex items-center gap-1.5">
+                <button onClick={recategorizeAll} className="text-xs font-medium bg-rose-50 hover:bg-rose-100 text-rose-700 px-3 py-2 rounded-xl flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5" />
                   סווג מחדש
                 </button>
@@ -2118,7 +2238,7 @@ export default function App() {
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full text-sm text-right">
-                  <thead className="bg-slate-50 text-xs text-slate-600 border-b">
+                  <thead className="bg-[#fff9fa] text-xs text-slate-600 border-b">
                     <tr>
                       <th className="p-3">תאריך</th>
                       <th className="p-3">תיאור</th>
@@ -2133,7 +2253,7 @@ export default function App() {
                       .filter((t) => txCatFilter === 'all' || t.category === txCatFilter)
                       .filter((t) => !txSearch || t.description.toLowerCase().includes(txSearch.toLowerCase()))
                       .map((t) => (
-                        <tr key={t.id} className="hover:bg-slate-50">
+                        <tr key={t.id} className="hover:bg-[#fff9fa]">
                           <td className="p-3 text-xs text-slate-500 whitespace-nowrap">{t.tx_date}</td>
                           <td className="p-3 font-medium">
                             {t.description}
@@ -2141,7 +2261,7 @@ export default function App() {
                           </td>
                           <td className="p-3 text-xs text-slate-600">{t.account}</td>
                           <td className="p-3">
-                            <select value={t.category} onChange={(e) => updateCategory(t, e.target.value)} className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs">
+                            <select value={t.category} onChange={(e) => updateCategory(t, e.target.value)} className="bg-[#fff9fa] border border-slate-200 rounded-lg px-2 py-1 text-xs">
                               {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
                             </select>
                           </td>
@@ -2149,7 +2269,7 @@ export default function App() {
                             {t.tx_type === 'income' ? '+' : '-'}{formatNIS(t.amount)}
                           </td>
                           <td className="p-3 text-center whitespace-nowrap">
-                            <button onClick={() => toggleInternal(t)} title={t.is_internal ? 'החזר לתזרים' : 'החרג מתזרים'} className={`p-1 ml-1 ${t.is_internal ? 'text-indigo-600' : 'text-slate-400 hover:text-indigo-600'}`}>
+                            <button onClick={() => toggleInternal(t)} title={t.is_internal ? 'החזר לתזרים' : 'החרג מתזרים'} className={`p-1 ml-1 ${t.is_internal ? 'text-rose-500' : 'text-slate-400 hover:text-rose-500'}`}>
                               {t.is_internal ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
                             </button>
                             <button onClick={() => deleteTx(t.id)} title="מחק" className="text-slate-400 hover:text-rose-600 p-1"><Trash2 className="w-4 h-4" /></button>
@@ -2175,13 +2295,13 @@ export default function App() {
                   const pct = limit > 0 ? Math.min(100, Math.round((spent / limit) * 100)) : 0;
                   const rawPct = limit > 0 ? Math.round((spent / limit) * 100) : 0;
                   return (
-                    <div key={c.id} className="p-4 rounded-xl border border-slate-200 bg-slate-50/50">
+                    <div key={c.id} className="p-4 rounded-xl border border-slate-200 bg-[#fff9fa]/50">
                       <div className="flex justify-between text-sm font-bold mb-2">
                         <span>{c.icon} {c.id}</span>
                         <span className={rawPct >= 100 ? 'text-rose-600' : 'text-slate-600'}>{rawPct}%</span>
                       </div>
                       <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden mb-2">
-                        <div className={`h-full rounded-full ${rawPct >= 100 ? 'bg-rose-500' : rawPct >= 80 ? 'bg-amber-500' : 'bg-indigo-600'}`} style={{ width: `${pct}%` }} />
+                        <div className={`h-full rounded-full ${rawPct >= 100 ? 'bg-rose-500' : rawPct >= 80 ? 'bg-amber-500' : 'bg-rose-400'}`} style={{ width: `${pct}%` }} />
                       </div>
                       <div className="flex justify-between items-center text-xs text-slate-600">
                         <span>הוצאה: <strong>{formatNIS(spent)}</strong></span>
@@ -2204,7 +2324,7 @@ export default function App() {
             <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
               <div className="flex justify-between items-center mb-4">
                 <h2 className="text-lg font-bold">יעדי חיסכון משותפים</h2>
-                <button onClick={() => setShowAddGoal(true)} className="text-xs font-semibold bg-slate-900 text-white px-3 py-2 rounded-xl">+ יעד חדש</button>
+                <button onClick={() => setShowAddGoal(true)} className="text-xs font-semibold bg-rose-400 text-white px-3 py-2 rounded-xl">+ יעד חדש</button>
               </div>
               {goals.length === 0 ? (
                 <p className="text-sm text-slate-400">עדיין לא הוגדרו יעדי חיסכון.</p>
@@ -2213,17 +2333,17 @@ export default function App() {
                   {goals.map((g) => {
                     const pct = g.target_amount > 0 ? Math.min(100, Math.round((g.current_amount / g.target_amount) * 100)) : 0;
                     return (
-                      <div key={g.id} className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 space-y-2.5">
+                      <div key={g.id} className="p-4 rounded-xl border border-slate-200 bg-[#fff9fa]/50 space-y-2.5">
                         <div className="flex justify-between font-bold">
                           <span>{g.title}</span>
                           <span className="text-xs bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-full">{pct}%</span>
                         </div>
                         <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
-                          <div className="h-full bg-indigo-600 rounded-full" style={{ width: `${pct}%` }} />
+                          <div className="h-full bg-rose-400 rounded-full" style={{ width: `${pct}%` }} />
                         </div>
                         <div className="flex justify-between text-xs text-slate-600">
                           <span>{formatNIS(g.current_amount)} מתוך {formatNIS(g.target_amount)}</span>
-                          <button onClick={() => depositGoal(g)} className="text-indigo-700 font-semibold hover:underline">+ הפקד ₪500</button>
+                          <button onClick={() => depositGoal(g)} className="text-rose-700 font-semibold hover:underline">+ הפקד ₪500</button>
                         </div>
                       </div>
                     );
@@ -2250,7 +2370,7 @@ export default function App() {
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowBankModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
-              <button type="submit" className="px-5 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white">שמור</button>
+              <button type="submit" className="px-5 py-2 rounded-xl text-sm font-semibold bg-rose-400 text-white">שמור</button>
             </div>
           </form>
         </div>
@@ -2284,7 +2404,7 @@ export default function App() {
             </select>
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowAddTx(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
-              <button type="submit" className="px-5 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white">שמור</button>
+              <button type="submit" className="px-5 py-2 rounded-xl text-sm font-semibold bg-rose-400 text-white">שמור</button>
             </div>
           </form>
         </div>
@@ -2299,7 +2419,7 @@ export default function App() {
             <input type="number" min="0" required placeholder="נחסך עד כה (₪)" value={newGoal.current_amount} onChange={(e) => setNewGoal({ ...newGoal, current_amount: e.target.value })} className="w-full border rounded-xl px-3 py-2 text-sm" />
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowAddGoal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
-              <button type="submit" className="px-4 py-2 rounded-xl text-sm font-semibold bg-slate-900 text-white">שמור</button>
+              <button type="submit" className="px-4 py-2 rounded-xl text-sm font-semibold bg-rose-400 text-white">שמור</button>
             </div>
           </form>
         </div>
@@ -2310,7 +2430,7 @@ export default function App() {
           <form onSubmit={saveLoan} className="bg-white rounded-2xl max-w-md w-full p-6 space-y-3 shadow-xl">
             <div className="flex items-center justify-between gap-2">
               <h3 className="font-bold text-lg">{loanForm.id ? 'עריכת הלוואה' : 'הוספת הלוואה פעילה'}</h3>
-              <label className="cursor-pointer text-xs font-semibold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3 py-1.5 rounded-xl flex items-center gap-1">
+              <label className="cursor-pointer text-xs font-semibold bg-rose-50 hover:bg-rose-100 text-rose-700 px-3 py-1.5 rounded-xl flex items-center gap-1">
                 <UploadCloud className="w-3.5 h-3.5" />
                 העלה לוח סילוקין
                 <input
@@ -2376,7 +2496,7 @@ export default function App() {
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowLoanModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
-              <button type="submit" className="bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור הלוואה</button>
+              <button type="submit" className="bg-rose-400 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור הלוואה</button>
             </div>
           </form>
         </div>
@@ -2385,7 +2505,7 @@ export default function App() {
       {showAiModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white rounded-2xl max-w-lg w-full max-h-[85vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+            <div className="px-5 py-4 bg-rose-400 text-white flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-5 h-5 text-amber-300" />
                 <div>
@@ -2398,20 +2518,20 @@ export default function App() {
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50">
+            <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#fff9fa]">
               {aiMessages.length === 0 && (
                 <div className="space-y-2">
                   <p className="text-xs text-slate-500">שאלו כל שאלה על המצב שלכם, או בחרו שאלה מהירה:</p>
                   <div className="flex flex-wrap gap-2">
                     {[
-                      'נתח לי את המצב החודש ואיפה אפשר לקצץ',
-                      'מה עוד צפוי להיכנס ולרדת עד סוף החודש?',
-                      'איך להימנע מחריגה מהמסגרת בתחילת החודש הבא?',
+                      'בחודש שבו אני לא נוגע בכלום — כמה כסף נשאר לי?',
+                      'בחודש הבא אחרי ה־10 — כמה יישאר לי אם אעצור הוצאות מעכשיו?',
+                      'אילו הוראות קבע עדיין לא ירדו בכאל וכמה מרווח יש לי מהמסגרת?',
                     ].map((preset) => (
                       <button
                         key={preset}
                         onClick={() => askAiAdvisor(preset)}
-                        className="text-xs bg-white hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 text-slate-700 px-3 py-2 rounded-xl text-right transition"
+                        className="text-xs bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-300 text-slate-700 px-3 py-2 rounded-xl text-right transition"
                       >
                         {preset}
                       </button>
@@ -2425,7 +2545,7 @@ export default function App() {
                   key={idx}
                   className={`p-3 rounded-2xl text-sm whitespace-pre-wrap leading-relaxed ${
                     m.role === 'user'
-                      ? 'bg-indigo-600 text-white mr-8'
+                      ? 'bg-rose-400 text-white mr-8'
                       : m.isError
                       ? 'bg-rose-50 border border-rose-200 text-rose-800 ml-4'
                       : 'bg-white border border-slate-200 text-slate-800 ml-4 shadow-sm'
@@ -2454,12 +2574,12 @@ export default function App() {
                 value={aiQuestion}
                 onChange={(e) => setAiQuestion(e.target.value)}
                 placeholder="שאלו את ה-AI על החשבון, כאל, מקס או הלוואות..."
-                className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-sm"
+                className="flex-1 bg-[#fff9fa] border border-slate-200 rounded-xl px-3 py-2 text-sm"
               />
               <button
                 type="submit"
                 disabled={aiLoading || !aiQuestion.trim()}
-                className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 py-2 rounded-xl text-sm font-semibold"
+                className="bg-rose-400 hover:bg-rose-500 disabled:opacity-50 text-white px-4 py-2 rounded-xl text-sm font-semibold"
               >
                 שלח
               </button>
@@ -2481,7 +2601,7 @@ export default function App() {
             </div>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setShowSalaryModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
-              <button type="submit" className="bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור</button>
+              <button type="submit" className="bg-rose-400 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור</button>
             </div>
           </form>
         </div>
@@ -2502,7 +2622,7 @@ export default function App() {
             </div>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setShowCardModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
-              <button type="submit" className="bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור</button>
+              <button type="submit" className="bg-rose-400 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור</button>
             </div>
           </form>
         </div>
@@ -2537,7 +2657,7 @@ export default function App() {
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowFixedModal(false)} className="px-4 py-2 text-sm text-slate-600">ביטול</button>
-              <button type="submit" className="bg-indigo-600 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור</button>
+              <button type="submit" className="bg-rose-400 text-white px-4 py-2 rounded-xl text-sm font-semibold">שמור</button>
             </div>
           </form>
         </div>
@@ -2624,10 +2744,10 @@ function ReviewRow({ group, onApprove }) {
             <div className="text-[10px] text-slate-400">סה״כ ({group.count}): {formatNIS(group.total)}</div>
           )}
         </div>
-        <select value={cat} onChange={(e) => setCat(e.target.value)} className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs">
+        <select value={cat} onChange={(e) => setCat(e.target.value)} className="bg-[#fff9fa] border border-slate-200 rounded-lg px-2 py-1 text-xs">
           {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.icon} {c.id}</option>)}
         </select>
-        <button onClick={() => onApprove(tx, cat, group.ids)} className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1">
+        <button onClick={() => onApprove(tx, cat, group.ids)} className="bg-rose-400 hover:bg-rose-500 text-white text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1">
           <Check className="w-3.5 h-3.5" />
           אשר
         </button>

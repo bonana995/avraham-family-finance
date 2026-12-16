@@ -172,24 +172,61 @@ async function parsePdf(file) {
       });
   }
 
-  const detectedSource = detectSource([], lines.slice(0, 5).join(' '), file.name);
+  const headText = lines.slice(0, 12).join(' ');
+  let detectedSource = detectSource([], headText, file.name);
+  if (!detectedSource && (headText.includes('עובר ושב') || headText.includes('יתרה נוכחית'))) {
+    detectedSource = 'מזרחי טפחות';
+  }
+
+  let latestBalance = null;
+  for (const l of lines.slice(0, 15)) {
+    if (l.includes('יתרה נוכחית')) {
+      const bm = l.match(/(-?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|-?\d+(?:\.\d{1,2})?)(-?)/);
+      // Look for trailing minus or ₪-
+      const neg = l.includes('₪-') || /\d-/.test(l);
+      const nums = [...l.matchAll(/(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?)/g)].map((m) => parseFloat(m[1].replace(/,/g, '')));
+      const balCandidates = nums.filter((n) => n > 100 || l.includes('₪'));
+      if (balCandidates.length > 0) {
+        const val = balCandidates[balCandidates.length - 1];
+        latestBalance = neg ? -Math.abs(val) : val;
+      }
+      break;
+    }
+  }
+
   const results = [];
   const dateRegex = /(\d{2}[\/\.\-]\d{2}[\/\.\-]\d{2,4})/;
-  const amountRegex = /(-?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?)\s*₪?/g;
+  const amountRegex = /(-?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?-?)/g;
   lines.forEach((line) => {
+    if (line.includes('יתרה נוכחית') || line.includes('תנועות בחשבון') || line.includes('עמוד ')) return;
     const dMatch = line.match(dateRegex);
-    const nums = [...line.matchAll(amountRegex)].map((m) => parseFloat(m[1].replace(/,/g, '')));
-    if (dMatch && nums.length > 0) {
-      const amount = Math.abs(nums[nums.length - 1]);
-      if (amount > 0 && amount < 500000) {
-        const description = line.replace(dateRegex, '').replace(/-?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?\s*₪?/g, '').trim() || 'תנועה מ-PDF';
-        results.push({ tx_date: normalizeDate(dMatch[1]), description, amount, tx_type: 'expense', installment_current: null, installment_total: null });
-      }
-    }
-  });
-  return { rows: results, detectedSource };
-}
+    if (!dMatch) return;
+    const tx_date = normalizeDate(dMatch[1]);
+    if (!tx_date) return;
 
+    const rest = line.replace(dMatch[0], ' ');
+    const tokens = [...rest.matchAll(amountRegex)]
+      .map((m) => m[1])
+      .filter((t) => t.includes('.') || t.includes(',') || t.endsWith('-'));
+
+    if (tokens.length === 0) return;
+    // First decimal/amount token is usually transaction amount (second is running balance, last integer is reference)
+    const amtTok = tokens[0];
+    const isNeg = amtTok.startsWith('-') || amtTok.endsWith('-');
+    const amount = Math.abs(parseFloat(amtTok.replace(/[-,]/g, '')));
+    if (!amount || amount < 0.01 || amount > 500000) return;
+
+    const tx_type = isNeg ? 'expense' : 'income';
+    const description = rest
+      .replace(dateRegex, '')
+      .replace(/-?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?-?/g, '')
+      .replace(/\s+/g, ' ')
+      .trim() || 'תנועה מ-PDF';
+
+    results.push({ tx_date, description, amount, tx_type, installment_current: null, installment_total: null, balance: null });
+  });
+  return { rows: results, detectedSource, latestBalance };
+}
 
 export async function parseLoanScheduleFile(file) {
   const ext = file.name.split('.').pop().toLowerCase();

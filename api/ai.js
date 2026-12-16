@@ -15,9 +15,8 @@ export default async function handler(req, res) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   try {
-    const { mode = 'chat', question, context, items, categories, imageBase64, mimeType } = req.body || {};
+    const { mode = 'chat', question, history = [], context, items, categories, imageBase64, mimeType } = req.body || {};
 
-    // Mode 1: Auto-categorize unknown merchants in bulk
     if (mode === 'categorize') {
       const prompt = `אתה מסווג הוצאות והכנסות למשק בית ישראלי.
 לכל בית עסק ברשימה, בחר את הקטגוריה המתאימה ביותר מתוך הרשימה המותרת בלבד:
@@ -43,13 +42,13 @@ ${JSON.stringify(items || [])}`;
       return res.status(200).json(JSON.parse(rawText));
     }
 
-    // Mode 2: Smart audit for duplicates & anomalies
     if (mode === 'audit') {
-      const prompt = `אתה מבקר פיננסי זוגי חד עין. סרוק את נתוני משק הבית והעסקאות האחרונות ומצא:
-1. חיובים כפולים או מנויים כפולים (למשל אותו שירות שירד פעמיים בחודש כמו Google One או ספק דומה).
-2. קטגוריות או בתי עסק שקפצו בצורה חריגה.
-3. סיכון תזרימי מול מסגרת המינוס ומועדי חיוב.
-כתוב 3 עד 4 נקודות קצרות, חדות ופרקטיות בעברית (בלי הקדמה ובלי סיכום מיותר), עם מספרים מדויקים מתוך הנתונים בלבד.
+      const prompt = `אתה מבקר פיננסי זוגי חד עין שעובד לפי מחזור ה-10 לחודש (כל החיובים הקבועים, האשראי והמשכורות מתנקזים ל-10 לחודש).
+סרוק את הנתונים ומצא:
+1. חיובים כפולים או מנויים כפולים (למשל חיוב כפול באותו סכום או שירות כפול).
+2. הוצאות חריגות או קטגוריות שקפצו.
+3. השורה התחתונה ל-10 לחודש: כמה כסף יישאר בעו"ש וכמה מרווח נשאר ממסגרת המינוס.
+כתוב 3 נקודות קצרות, חדות ומדויקות בעברית (בלי הקדמה ובלי סיכום כללי), עם מספרים מדויקים מתוך הנתונים בלבד.
 
 נתונים:
 ${JSON.stringify(context || {})}`;
@@ -59,7 +58,7 @@ ${JSON.stringify(context || {})}`;
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.3, maxOutputTokens: 700 },
+          generationConfig: { temperature: 0.2, maxOutputTokens: 700 },
         }),
       });
       const data = await r.json();
@@ -68,16 +67,15 @@ ${JSON.stringify(context || {})}`;
       return res.status(200).json({ answer });
     }
 
-    // Mode 3: Vision extraction from screenshot / receipt / bank photo
     if (mode === 'vision') {
       if (!imageBase64 || !mimeType) {
         return res.status(400).json({ error: 'חסרה תמונה לניתוח' });
       }
       const prompt = `נתח את צילום המסך / המסמך המצורף של בנק, כרטיס אשראי, לוח סילוקין או קבלה מישראל.
-חלץ JSON בלבד בפורמט הבא (השמט שדות שלא קיימים בתמונה):
+חלץ JSON בלבד בפורמט הבא:
 {
   "summary": "תיאור קצר בעברית של מה שזוהה בתמונה",
-  "bankBalance": null או מספר (למשל -5555.31),
+  "bankBalance": null או מספר (למשל -1314.21),
   "overdraftLimit": null או מספר חיובי (למשל 6000),
   "account": "מזרחי טפחות" או "כאל" או "מקס",
   "transactions": [
@@ -112,31 +110,56 @@ ${JSON.stringify(context || {})}`;
       return res.status(200).json(JSON.parse(rawText));
     }
 
-    // Default Mode: Financial Advisor Chat
     if (!question) {
       return res.status(400).json({ error: 'שאלה ריקה' });
     }
 
-    const systemPrompt = `אתה יועץ פיננסי זוגי חכם, ישיר ופרקטי עבור משק בית ישראלי (משתמשים באפליקציית זוגי-פיננס עם בנק מזרחי טפחות, כאל ומקס).
-ענה בעברית טבעית, חמה וברורה, עם מספרים מדויקים מתוך הנתונים שקיבלת בלבד. אל תמציא מספרים.
-הדגש תזרים, מסגרת מינוס, מועדי חיוב אשראי (כאל/מקס ב-2/3 לחודש מול משכורות), קצבאות, והמלצות פרקטיות קצרות.
+    const systemPrompt = `אתה העוזר הפיננסי האישי והחד של בניאל וירדן באפליקציית "זוגי-פיננס".
+דבר בעברית טבעית, חמה, ישירה ומדויקת — כמו שותף שמכיר את החשבון שלהם בעל פה.
 
-נתוני משק הבית הנוכחיים (JSON):
+כללי הברזל של התשובות שלך:
+1. **המודל הוא מחזור ה-10 לחודש** (לעולם לא סוף חודש קלנדרי!): כל המשכורות, ההורדות הקבועות בבנק (ליסינג, הלוואה, ארנונה) וחיובי כאל ומקס מתנקזים ל-10 לחודש (מלבד ₪60 מפעל הפיס ב-1 לחודש).
+2. **תמיד פותחים בשורה התחתונה**: תן מיד במשפט הראשון את המספר הסופי בשקלים — כמה יישאר בעו"ש אחרי ה-10 לחודש וכמה מרווח נשאר ממסגרת המינוס.
+3. **אחרי השורה התחתונה, תן חשבון פשוט ומדויק שורה-שורה** מתוך הנתונים ב-JSON:
+   - יתרה היום בבנק
+   - + כניסות צפויות עד ה-10 (משכורות + קצבת ילדים)
+   - − הורדות קבועות בבנק
+   - − כאל ב-10 (ציין כמה כבר באקסל וכמה הוראות קבע שטרם ירדו, כולל פירוט שמות וסכומים אם רלוונטי)
+   - − מקס ב-10
+4. **הפרד בין שני מצבים**:
+   - **החודש הקרוב עד ה-10** (upcoming10thCycle): כולל את היתרה היום והחיובים שכבר הצטברו בכאל/מקס.
+   - **חודש נקי (בלי לגעת בכלום)** (cleanMonthBaseline): כמה נשאר בחודש רגיל מהכנסות קבועות פחות הוצאות קבועות בלבד, למחיה שוטפת ולחיסכון.
+5. **אפס חפירות**: בלי הקדמות גנריות, בלי עצות כלליות של "כדאי לעשות תקציב", ובלי להמציא מספרים שלא מופיעים ב-JSON.
+
+נתוני החשבון והמחזור בזמן אמת (JSON):
 ${JSON.stringify(context || {}, null, 2)}`;
+
+    const contents = [
+      { role: 'user', parts: [{ text: systemPrompt }] },
+      { role: 'model', parts: [{ text: 'מובן. אענה תמיד בשורה התחתונה קודם, עם חשבון מדויק של מחזור ה-10 לחודש וההפרדה לחודש נקי, בלי הקדמות מיותרות.' }] },
+    ];
+
+    if (Array.isArray(history)) {
+      history.slice(-6).forEach((m) => {
+        if (m?.text) {
+          contents.push({
+            role: m.role === 'user' ? 'user' : 'model',
+            parts: [{ text: m.text }],
+          });
+        }
+      });
+    }
+
+    contents.push({ role: 'user', parts: [{ text: question }] });
 
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: `${systemPrompt}\n\nשאלת המשתמש: ${question}` }],
-          },
-        ],
+        contents,
         generationConfig: {
-          temperature: 0.4,
-          maxOutputTokens: 1200,
+          temperature: 0.2,
+          maxOutputTokens: 1100,
         },
       }),
     });
